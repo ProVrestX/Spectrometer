@@ -18,13 +18,13 @@ frames:
 	ffmpeg -y -f v4l2 -input_format yuyv422 -video_size 1280x720 -framerate 30 -i /dev/video2 -frames:v 16 frames/frame_%02d.png
 
 setting:
-	sudo python3 camera_settings_libuvc.py
+	sudo python3 camera_settings.py
 
 setting_show:
-	sudo python3 camera_settings_libuvc.py --show
+	sudo python3 camera_settings.py --show
 
 setting_reset:
-	sudo python3 camera_settings_libuvc.py --reset
+	sudo python3 camera_settings.py --reset
 
 sum:
 	python3 sum_photos.py frames --mode sum

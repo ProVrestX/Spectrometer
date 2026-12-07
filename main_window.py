@@ -1,5 +1,7 @@
+import json
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +41,7 @@ BOARD_ACTIVITY = {
 }
 
 PHOTO_DIR = Path(__file__).resolve().parent / "photo"
+CALIBRATION_FILE = Path(__file__).resolve().parent / "calibration.json"
 SERIES_PHOTO_COUNT = 16
 SERIES_FRAME_TIMEOUT_MS = 5000
 # False — без сжатия, максимально быстро; True — сжатие PNG с уровнем PNG_COMPRESSION
@@ -55,6 +58,48 @@ def _save_png(image: QImage, path: Path) -> bool:
     elif PNG_COMPRESSION >= 0:
         writer.setCompression(PNG_COMPRESSION)
     return writer.write(image)
+
+
+@dataclass(frozen=True)
+class WavelengthCalibration:
+    """Polynomial mapping from (prism encoder, x pixel) to wavelength in nm."""
+
+    x_max: float
+    pixels_per_tick: float
+    c0: float
+    c1: float
+    c2: float
+
+    def wavelength_nm(self, encoder: float, x: float) -> float:
+        q = encoder + (self.x_max - x) / self.pixels_per_tick
+        return self.c0 + self.c1 * q + self.c2 * q * q
+
+    def frame_wavelengths_nm(self, encoder: float) -> tuple[float, float, float]:
+        return (
+            self.wavelength_nm(encoder, 0.0),
+            self.wavelength_nm(encoder, self.x_max / 2.0),
+            self.wavelength_nm(encoder, self.x_max),
+        )
+
+
+def _load_wavelength_calibration(path: Path = CALIBRATION_FILE) -> WavelengthCalibration | None:
+    """Load wavelength calibration coefficients from JSON, returning None if missing/invalid."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        poly = data["wavelength_poly_nm"]
+        x_max = float(data["x_max"])
+        pixels_per_tick = float(data["pixels_per_tick"])
+        if pixels_per_tick == 0.0:
+            return None
+        return WavelengthCalibration(
+            x_max=x_max,
+            pixels_per_tick=pixels_per_tick,
+            c0=float(poly["c0"]),
+            c1=float(poly["c1"]),
+            c2=float(poly["c2"]),
+        )
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
 
 
 class PhotoView(QWidget):
@@ -115,6 +160,7 @@ class MainWindow(QMainWindow):
         self._series_restore_video = False
         self._series_futures: list[tuple[Path, Future[bool]]] = []
         self._save_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+        self._wavelength_calibration = _load_wavelength_calibration(CALIBRATION_FILE)
 
         self._build_window()
         self._position_timer = QTimer(self)
@@ -324,6 +370,21 @@ class MainWindow(QMainWindow):
         self.photo = PhotoView()
         self.photo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         layout.addWidget(self.photo, 1)
+        wavelength_row = QHBoxLayout()
+        wavelength_row.setContentsMargins(12, 0, 12, 0)
+        self.wavelength_left = QLabel("— нм")
+        self.wavelength_left.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.wavelength_left.setAccessibleName("Длина волны слева")
+        self.wavelength_center = QLabel("— нм")
+        self.wavelength_center.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
+        self.wavelength_center.setAccessibleName("Длина волны по центру")
+        self.wavelength_right = QLabel("— нм")
+        self.wavelength_right.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.wavelength_right.setAccessibleName("Длина волны справа")
+        wavelength_row.addWidget(self.wavelength_left, 1)
+        wavelength_row.addWidget(self.wavelength_center, 1)
+        wavelength_row.addWidget(self.wavelength_right, 1)
+        layout.addLayout(wavelength_row)
         self.take_photo = QPushButton("Сделать фото")
         self.toggle_video = QPushButton("Включить видео")
         self.save_photo = QPushButton("Сохранить фото")
@@ -520,6 +581,15 @@ class MainWindow(QMainWindow):
         target = self._number_text(position.target if position else None)
         self.encoder.setText(f"Энкодер: {encoder} тиков")
         self.step.setText(f"Шаг двигателя: {step}   Цель: {target} (по POS?)")
+        if position is not None and self._wavelength_calibration is not None:
+            left_nm, center_nm, right_nm = self._wavelength_calibration.frame_wavelengths_nm(position.encoder)
+            self.wavelength_left.setText(f"{left_nm:.2f} нм")
+            self.wavelength_center.setText(f"{center_nm:.2f} нм")
+            self.wavelength_right.setText(f"{right_nm:.2f} нм")
+        else:
+            self.wavelength_left.setText("— нм")
+            self.wavelength_center.setText("— нм")
+            self.wavelength_right.setText("— нм")
 
     def _append_board_log(self, category: str, message: str):
         marker = {"TX": "→", "RX": "←", "ERROR": "Ошибка", "INFO": "Приложение"}.get(category, category)
