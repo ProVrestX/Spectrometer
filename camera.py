@@ -1,22 +1,38 @@
 """Capture still images and live video frames from cameras available to Qt Multimedia."""
 
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
 from PySide6.QtMultimedia import (
     QCamera,
+    QCameraFormat,
     QImageCapture,
     QMediaCaptureSession,
     QMediaDevices,
     QVideoFrame,
+    QVideoFrameFormat,
     QVideoSink,
 )
 
 
 CAPTURE_TIMEOUT_MS = 8_000
-VIDEO_FRAME_INTERVAL_S = 1.0 / 30.0
+VIDEO_FPS = 30
+VIDEO_FRAME_INTERVAL_S = 1.0 / VIDEO_FPS
+PREFERRED_PIXEL_FORMAT = QVideoFrameFormat.PixelFormat.Format_YUYV
+
+
+def _select_camera_format(formats: Sequence[QCameraFormat]) -> QCameraFormat | None:
+    """Pick the highest-resolution uncompressed YUYV format if available."""
+    yuyv = [fmt for fmt in formats if fmt.pixelFormat() == PREFERRED_PIXEL_FORMAT]
+    if not yuyv:
+        return None
+    return max(
+        yuyv,
+        key=lambda fmt: (fmt.resolution().width() * fmt.resolution().height(), -fmt.minFrameRate()),
+    )
 
 
 @dataclass(frozen=True)
@@ -81,6 +97,9 @@ class CameraController(QObject):
             return
 
         camera = QCamera(device, self)
+        preferred = _select_camera_format(device.videoFormats())
+        if preferred is not None:
+            camera.setCameraFormat(preferred)
         self._camera = camera
         self._device_id = device_id
         camera.activeChanged.connect(self._on_camera_active_changed)

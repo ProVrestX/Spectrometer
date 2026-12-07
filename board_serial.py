@@ -20,11 +20,17 @@ _REPLIES = {
     "READ?": {"state"},
     "MOVP": {"move"},
     "SETP": {"set"},
+    "MOVPE": {"move_encoder"},
+    "SETPE": {"set_encoder"},
+    "MOVM": {"move_matrix"},
+    "SETM": {"set_matrix"},
     "RUN": {"run"},
     "MS": {"ms"},
     "SPEEDP": {"speed"},
+    "SPEEDM": {"speed_matrix"},
     "ACCELP": {"accel"},
     "HOME": {"home_complete", "home_error"},
+    "HOMEM": {"home_complete", "home_error"},
     "STOP": {"stop"},
     "INIT": {"init"},
 }
@@ -38,7 +44,9 @@ class _Pending:
 
     def matches(self, reply: Message) -> bool:
         if reply.kind == "reply_error":
-            return self.role == "user" and self.command in {"MOVP", "SETP", "RUN", "MS", "SPEEDP", "ACCELP"}
+            return self.role == "user" and self.command in {
+                "MOVP", "SETP", "MOVPE", "SETPE", "MOVM", "SETM", "RUN", "MS", "SPEEDP", "SPEEDM", "ACCELP"
+            }
         return reply.kind in _REPLIES[self.command] and (
             self.value is None or self.value == reply.value
         )
@@ -71,6 +79,7 @@ class BoardSerial(QObject):
         self._run: int | None = None
         self._ms: int | None = None
         self._speed: int | float | None = None
+        self._matrix_speed: int | float | None = None
         self._acceleration: int | None = None
         self._pending: _Pending | None = None
         self._checks: deque[str] = deque()
@@ -109,6 +118,10 @@ class BoardSerial(QObject):
         return self._speed
 
     @property
+    def matrix_speed(self) -> int | float | None:
+        return self._matrix_speed
+
+    @property
     def acceleration(self) -> int | None:
         return self._acceleration
 
@@ -131,7 +144,7 @@ class BoardSerial(QObject):
             return False
 
         self.log_line.emit("INFO", f"Открыт {name}. Проверка платы на скорости {BAUD_RATE} бод.")
-        self._start_checks("handshake", ("*IDN?", *_SNAPSHOT))
+        self._start_checks("handshake", ("*IDN?", "INIT", *_SNAPSHOT))
         return self._connection != "disconnected"
 
     def disconnect_port(self) -> None:
@@ -153,13 +166,13 @@ class BoardSerial(QObject):
             return self._connection == "connected"
         if self._activity != "idle":
             return self._reject("Дождитесь завершения текущей операции с платой.")
-        if command in {"MOVP", "SETP"} and self._run != 1:
+        if command in {"MOVP", "SETP", "MOVPE", "SETPE", "MOVM", "SETM"} and self._run != 1:
             return self._reject("Перед перемещением включите драйверы кнопкой RUN 1.")
-        if command == "HOME":
+        if command in {"HOME", "HOMEM"}:
             self._homing = True
             self._run = None
 
-        timeout = HOME_TIMEOUT_MS if command == "HOME" else REPLY_TIMEOUT_MS
+        timeout = HOME_TIMEOUT_MS if command in {"HOME", "HOMEM"} else REPLY_TIMEOUT_MS
         return self._write(_Pending(command, value, "user"), wire, timeout)
 
     def _send_stop(self, wire: bytes) -> bool:
@@ -239,6 +252,7 @@ class BoardSerial(QObject):
             if value.run == 0:
                 self._backoff = False
             self._speed = value.prism_speed
+            self._matrix_speed = value.x_speed
             self._set_encoder(value.encoder)
             self.state_changed.emit(value)
         elif kind == "run":
@@ -249,6 +263,8 @@ class BoardSerial(QObject):
             self._ms = value
         elif kind == "speed":
             self._speed = value
+        elif kind == "speed_matrix":
+            self._matrix_speed = value
         elif kind == "accel":
             self._acceleration = value
         elif kind == "home_started":
@@ -282,7 +298,8 @@ class BoardSerial(QObject):
             self._run = 0
             self._ms = 0
             self._acceleration = None
-            self._refresh_needed = True
+            if self._sequence_role != "handshake":
+                self._refresh_needed = True
 
     def _set_encoder(self, encoder: int) -> None:
         position = replace(self._position, encoder=encoder) if self._position else Position(encoder)
@@ -343,12 +360,14 @@ class BoardSerial(QObject):
             self._update_activity()
 
     def _forget_confirmation(self, command: str) -> None:
-        if command in {"HOME", "RUN", "STOP"}:
+        if command in {"HOME", "HOMEM", "RUN", "STOP"}:
             self._run = None
         elif command == "MS":
             self._ms = None
         elif command == "SPEEDP":
             self._speed = None
+        elif command == "SPEEDM":
+            self._matrix_speed = None
         elif command == "ACCELP":
             self._acceleration = None
 
@@ -369,7 +388,7 @@ class BoardSerial(QObject):
         self._refresh_needed = False
         self._position = None
         self._state = None
-        self._run = self._ms = self._speed = self._acceleration = None
+        self._run = self._ms = self._speed = self._matrix_speed = self._acceleration = None
         self._set_connection("disconnected")
         if self._port.isOpen():
             self._port.close()

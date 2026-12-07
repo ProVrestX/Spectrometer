@@ -9,13 +9,18 @@ IDENTITY = "Lab_ust_Spectrometer interface v. 1.0 (C) 2026"
 LONG_MAX = (1 << 31) - 1
 MAX_MOVE_DELTA = LONG_MAX // 16
 
-_NO_ARGUMENT = {"*IDN?", "POS?", "READ?", "HOME", "STOP", "INIT"}
+_NO_ARGUMENT = {"*IDN?", "POS?", "READ?", "HOME", "HOMEM", "STOP", "INIT"}
 _ARGUMENT_LIMITS = {
     "MOVP": (-MAX_MOVE_DELTA, MAX_MOVE_DELTA),
     "SETP": (-MAX_MOVE_DELTA, MAX_MOVE_DELTA),
+    "MOVPE": (-LONG_MAX, LONG_MAX),
+    "SETPE": (-LONG_MAX, LONG_MAX),
+    "MOVM": (-LONG_MAX, LONG_MAX),
+    "SETM": (-LONG_MAX, LONG_MAX),
     "RUN": (0, 1),
     "MS": (0, 1),
     "SPEEDP": (1, LONG_MAX),
+    "SPEEDM": (1, LONG_MAX),
     "ACCELP": (1, LONG_MAX),
 }
 
@@ -39,6 +44,7 @@ class BoardState:
     run: int
     sw_min: int
     sw_max: int
+    sw_mat: int | None = None
 
 
 @dataclass(frozen=True)
@@ -70,15 +76,20 @@ _TARGET_REACHED = re.compile(rf"Prism reached target: STEP=({_INTEGER}), ENC=({_
 _STATE = re.compile(
     rf"P=({_INTEGER}) \(ENC=({_INTEGER}), spd=({_SPEED})\), "
     rf"X=({_INTEGER}) \(spd=({_SPEED})\), Y=({_INTEGER}) \(spd=({_SPEED})\), "
-    r"RUN=([01]), SW_MIN=([01]), SW_MAX=([01])"
+    r"RUN=([01]), SW_MIN=([01]), SW_MAX=([01])(?:, SW_MAT=([01]))?"
 )
 _NUMERIC_LINES = {
     "telemetry": re.compile(rf"POS: ({_INTEGER})"),
     "move": re.compile(rf"Move Prism delta = ({_INTEGER})"),
     "set": re.compile(rf"Set Prism target = ({_INTEGER})"),
+    "move_encoder": re.compile(rf"Move Prism encoder delta = ({_INTEGER})"),
+    "set_encoder": re.compile(rf"Set Prism encoder target = ({_INTEGER})"),
+    "move_matrix": re.compile(rf"Move Matrix\(X\+Y\) delta = ({_INTEGER})"),
+    "set_matrix": re.compile(rf"Set Matrix\(X\+Y\) target = ({_INTEGER})"),
     "run": re.compile(r"Run: ([01])"),
     "ms": re.compile(r"Prism MS = ([01])"),
     "speed": re.compile(rf"Set Prism max speed = ({_INTEGER})"),
+    "speed_matrix": re.compile(rf"Set Matrix\(X\+Y\) max speed = ({_INTEGER})"),
     "accel": re.compile(rf"Set Prism accel = ({_INTEGER})"),
 }
 _EXACT_LINES = {
@@ -87,7 +98,12 @@ _EXACT_LINES = {
     "Motors initialized.": "init",
     "Homing prism...": "home_started",
     "Prism homing complete.": "home_complete",
+    "Prism homing stopped.": "home_error",
     "ERROR: Prism homing timeout.": "home_error",
+    "Homing matrix...": "home_started",
+    "Matrix homing complete.": "home_complete",
+    "Matrix homing stopped.": "home_error",
+    "ERROR: Matrix homing timeout.": "home_error",
     "Prism reached target": "target_reached",
     "Prism reached target.": "target_reached",
     "Limit switch MIN triggered! Backing off...": "limit_start",
@@ -101,6 +117,10 @@ _EXACT_LINES = {
     "ERROR: Opposite limit switch MAX triggered during backoff!": "limit_error",
     "ERROR: Backoff timeout from limit switch MIN!": "limit_error",
     "ERROR: Backoff timeout from limit switch MAX!": "limit_error",
+    "Limit switch MATRIX_MIN triggered! Backing off...": "limit_start",
+    "Limit switch MATRIX_MIN triggered!": "limit_notice",
+    "Backoff from limit switch MATRIX_MIN complete.": "limit_complete",
+    "ERROR: Backoff timeout from limit switch MATRIX_MIN!": "limit_error",
 }
 
 
@@ -122,10 +142,11 @@ def parse_line(line: str) -> Message:
         return Message("target_reached", text)
 
     if match := _STATE.fullmatch(text):
-        p, enc, p_speed, x, x_speed, y, y_speed, run, sw_min, sw_max = match.groups()
+        p, enc, p_speed, x, x_speed, y, y_speed, run, sw_min, sw_max, sw_mat = match.groups()
         state = BoardState(
             int(p), int(enc), float(p_speed), int(x), float(x_speed), int(y),
             float(y_speed), int(run), int(sw_min), int(sw_max),
+            int(sw_mat) if sw_mat is not None else None,
         )
         return Message("state", text, state)
 

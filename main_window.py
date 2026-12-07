@@ -1,8 +1,10 @@
+import os
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QLocale, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QImage, QIntValidator, QPainter
+from PySide6.QtGui import QColor, QImage, QImageWriter, QIntValidator, QPainter
 from PySide6.QtSerialPort import QSerialPortInfo
 from PySide6.QtWidgets import (
     QComboBox,
@@ -37,6 +39,22 @@ BOARD_ACTIVITY = {
 }
 
 PHOTO_DIR = Path(__file__).resolve().parent / "photo"
+SERIES_PHOTO_COUNT = 16
+SERIES_FRAME_TIMEOUT_MS = 5000
+# False — без сжатия, максимально быстро; True — сжатие PNG с уровнем PNG_COMPRESSION
+ENABLE_PNG_COMPRESSION = True
+# Уровень сжатия 0..100 при ENABLE_PNG_COMPRESSION = True (15 — быстрое сжатие, -1 — по умолчанию Qt)
+PNG_COMPRESSION = 15
+
+
+def _save_png(image: QImage, path: Path) -> bool:
+    """Save QImage as lossless PNG using ENABLE_PNG_COMPRESSION / PNG_COMPRESSION."""
+    writer = QImageWriter(str(path), b"png")
+    if not ENABLE_PNG_COMPRESSION:
+        writer.setCompression(0)
+    elif PNG_COMPRESSION >= 0:
+        writer.setCompression(PNG_COMPRESSION)
+    return writer.write(image)
 
 
 class PhotoView(QWidget):
@@ -92,12 +110,21 @@ class MainWindow(QMainWindow):
         self._photo_dir = PHOTO_DIR
         self._stop_during_home = False
         self._calibration_restore_video = False
+        self._series_dir: Path | None = None
+        self._series_saved = 0
+        self._series_restore_video = False
+        self._series_futures: list[tuple[Path, Future[bool]]] = []
+        self._save_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
 
         self._build_window()
         self._position_timer = QTimer(self)
         self._position_timer.setSingleShot(True)
         self._position_timer.setInterval(40)
         self._position_timer.timeout.connect(self._display_position)
+        self._series_timer = QTimer(self)
+        self._series_timer.setSingleShot(True)
+        self._series_timer.setInterval(SERIES_FRAME_TIMEOUT_MS)
+        self._series_timer.timeout.connect(self._on_series_timeout)
         self._connect_signals()
         self._refresh_ports()
         self._refresh_cameras(self.camera.devices())
@@ -187,6 +214,8 @@ class MainWindow(QMainWindow):
         motion = QGroupBox("Управление призмой")
         motion_layout = QVBoxLayout(motion)
         self.home = QPushButton("Дом")
+        self.home_matrix = QPushButton("HOME Matrix")
+        self.home_matrix.setToolTip("Поиск нуля матрицы (HOMEM)")
         self.stop = QPushButton("STOP")
         self.stop.setAccessibleName("STOP — остановить все двигатели")
         self.stop.setStyleSheet(
@@ -198,6 +227,7 @@ class MainWindow(QMainWindow):
         self.stop.setMinimumHeight(30)
         commands = QHBoxLayout()
         commands.addWidget(self.home)
+        commands.addWidget(self.home_matrix)
         commands.addWidget(self.stop)
         motion_layout.addLayout(commands)
         self.calibrate = QPushButton("Калибровка")
@@ -224,6 +254,11 @@ class MainWindow(QMainWindow):
         self.delta.setAccessibleName("Относительное перемещение в шагах")
         self.move = QPushButton("Переместить")
         form.addRow("На сколько шагов", self._field_with_button(self.delta, self.move))
+        self.encoder_delta = self._number_input(-LONG_MAX, LONG_MAX, "Например, -10")
+        self.encoder_delta.setAccessibleName("Относительное перемещение призмы по энкодеру в тиках")
+        self.move_encoder = QPushButton("Переместить")
+        self.move_encoder.setToolTip("Переместить призму по энкодеру (MOVPE)")
+        form.addRow("На сколько тиков", self._field_with_button(self.encoder_delta, self.move_encoder))
         self.microstep_mode = QComboBox()
         self.microstep_mode.setAccessibleName("Режим микрошага")
         self.microstep_mode.addItem("0 — крупный шаг", 0)
@@ -234,15 +269,29 @@ class MainWindow(QMainWindow):
         self.speed.setAccessibleName("Максимальная скорость в шагах в секунду")
         self.set_speed = QPushButton("Применить")
         form.addRow("Скорость, шаг/с", self._field_with_button(self.speed, self.set_speed))
-        self.acceleration = self._number_input(1, LONG_MAX, "Целое больше нуля")
-        self.acceleration.setAccessibleName("Ускорение в шагах в секунду в квадрате")
-        self.set_acceleration = QPushButton("Применить")
-        form.addRow("Ускорение, шаг/с²", self._field_with_button(self.acceleration, self.set_acceleration))
         motion_layout.addLayout(form)
         self.settings = QLabel()
         self.settings.setWordWrap(True)
         motion_layout.addWidget(self.settings)
         layout.addWidget(motion)
+
+        matrix_motion = QGroupBox("Управление матрицей")
+        matrix_layout = QVBoxLayout(matrix_motion)
+        matrix_form = QFormLayout()
+        matrix_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self.matrix_delta = self._number_input(-LONG_MAX, LONG_MAX, "Например, -10")
+        self.matrix_delta.setAccessibleName("Относительное перемещение матрицы в шагах")
+        self.matrix_move = QPushButton("Переместить")
+        matrix_form.addRow("На сколько шагов", self._field_with_button(self.matrix_delta, self.matrix_move))
+        self.matrix_speed = self._number_input(1, LONG_MAX, "Целое больше нуля")
+        self.matrix_speed.setAccessibleName("Максимальная скорость матрицы в шагах в секунду")
+        self.set_matrix_speed = QPushButton("Применить")
+        matrix_form.addRow("Скорость, шаг/с", self._field_with_button(self.matrix_speed, self.set_matrix_speed))
+        matrix_layout.addLayout(matrix_form)
+        self.matrix_settings = QLabel()
+        self.matrix_settings.setWordWrap(True)
+        matrix_layout.addWidget(self.matrix_settings)
+        layout.addWidget(matrix_motion)
         layout.addStretch()
         return controls
 
@@ -278,11 +327,16 @@ class MainWindow(QMainWindow):
         self.take_photo = QPushButton("Сделать фото")
         self.toggle_video = QPushButton("Включить видео")
         self.save_photo = QPushButton("Сохранить фото")
-        camera_buttons = QHBoxLayout()
-        camera_buttons.addWidget(self.take_photo)
-        camera_buttons.addWidget(self.toggle_video)
-        camera_buttons.addWidget(self.save_photo)
-        layout.addLayout(camera_buttons)
+        self.save_series = QPushButton("Сохранить серию фото")
+        self.save_series.setToolTip(f"Сохранить серию из {SERIES_PHOTO_COUNT} кадров в {PHOTO_DIR.name}/frames_...")
+        camera_buttons_top = QHBoxLayout()
+        camera_buttons_top.addWidget(self.take_photo)
+        camera_buttons_top.addWidget(self.toggle_video)
+        camera_buttons_bottom = QHBoxLayout()
+        camera_buttons_bottom.addWidget(self.save_photo)
+        camera_buttons_bottom.addWidget(self.save_series)
+        layout.addLayout(camera_buttons_top)
+        layout.addLayout(camera_buttons_bottom)
         self.camera_status = QLabel()
         self.camera_status.setWordWrap(True)
         layout.addWidget(self.camera_status)
@@ -305,6 +359,7 @@ class MainWindow(QMainWindow):
         self.calibration.log_message.connect(self._append_board_log)
 
         self.home.clicked.connect(lambda: self.board.send("HOME"))
+        self.home_matrix.clicked.connect(lambda: self.board.send("HOMEM"))
         self.stop.clicked.connect(self._stop_board)
         self.calibrate.clicked.connect(self._start_calibration)
         self.init_board.clicked.connect(lambda: self.board.send("INIT"))
@@ -313,16 +368,19 @@ class MainWindow(QMainWindow):
         self.read_position.clicked.connect(lambda: self.board.send("POS?"))
         self.read_state.clicked.connect(lambda: self.board.send("READ?"))
         self.move.clicked.connect(lambda: self._send_number("MOVP", self.delta))
+        self.move_encoder.clicked.connect(lambda: self._send_number("MOVPE", self.encoder_delta))
         self.set_speed.clicked.connect(lambda: self._send_number("SPEEDP", self.speed))
-        self.set_acceleration.clicked.connect(lambda: self._send_number("ACCELP", self.acceleration))
         self.set_microstep.clicked.connect(lambda: self.board.send("MS", self.microstep_mode.currentData()))
-        for field in (self.delta, self.speed, self.acceleration):
+        self.matrix_move.clicked.connect(lambda: self._send_number("MOVM", self.matrix_delta))
+        self.set_matrix_speed.clicked.connect(lambda: self._send_number("SPEEDM", self.matrix_speed))
+        for field in (self.delta, self.encoder_delta, self.speed, self.matrix_delta, self.matrix_speed):
             field.textChanged.connect(self._update_board_controls)
 
         self.cameras.currentIndexChanged.connect(self._select_camera)
         self.take_photo.clicked.connect(self._capture_photo)
         self.toggle_video.clicked.connect(self._toggle_video)
         self.save_photo.clicked.connect(self._save_photo)
+        self.save_series.clicked.connect(self._start_photo_series)
         self.camera.devices_changed.connect(self._refresh_cameras)
         self.camera.ready_changed.connect(self._camera_ready_changed)
         self.camera.image_captured.connect(self._show_photo)
@@ -407,15 +465,17 @@ class MainWindow(QMainWindow):
         self.board_status.setText(status)
         self.board_status.setVisible(bool(status))
 
-        for button in (self.home, self.init_board, self.enable_drivers, self.disable_drivers, self.set_microstep):
+        for button in (self.home, self.home_matrix, self.init_board, self.enable_drivers, self.disable_drivers, self.set_microstep):
             button.setEnabled(manual_idle)
         can_read = connected and activity in {"idle", "uncertain"} and not calibrating
         self.read_state.setEnabled(can_read)
         self.read_position.setEnabled(can_read)
         self.stop.setEnabled(connected and activity != "stopping")
         self.move.setEnabled(manual_idle and self.board.run == 1 and self.delta.hasAcceptableInput())
+        self.move_encoder.setEnabled(manual_idle and self.board.run == 1 and self.encoder_delta.hasAcceptableInput())
         self.set_speed.setEnabled(manual_idle and self.speed.hasAcceptableInput())
-        self.set_acceleration.setEnabled(manual_idle and self.acceleration.hasAcceptableInput())
+        self.matrix_move.setEnabled(manual_idle and self.board.run == 1 and self.matrix_delta.hasAcceptableInput())
+        self.set_matrix_speed.setEnabled(manual_idle and self.matrix_speed.hasAcceptableInput())
 
         run = {None: "—", 0: "выключены", 1: "включены"}[self.board.run]
         self.drivers.setText(f"Драйверы: {run}")
@@ -428,13 +488,17 @@ class MainWindow(QMainWindow):
             self.switches.setText(f"Концевики: MIN {min_switch}, MAX {max_switch} (по READ?)")
         ms = self._number_text(self.board.ms)
         speed = self._number_text(self.board.speed)
-        acceleration = self._number_text(self.board.acceleration)
-        self.settings.setText(f"На плате: MS {ms} · {speed} шаг/с · {acceleration} шаг/с²")
+        self.settings.setText(f"На плате: MS {ms} · {speed} шаг/с")
+        matrix_speed = self._number_text(self.board.matrix_speed)
+        self.matrix_settings.setText(f"На плате: {matrix_speed} шаг/с")
         self._update_calibration_button()
 
     def _update_calibration_button(self):
         self.calibrate.setEnabled(
-            self.calibration.can_start(camera_ready=self._camera_ready, capturing=self._capturing)
+            self.calibration.can_start(
+                camera_ready=self._camera_ready,
+                capturing=self._capturing or self._series_dir is not None,
+            )
         )
 
     @staticmethod
@@ -485,6 +549,9 @@ class MainWindow(QMainWindow):
             if self.calibration.active:
                 self.calibration.abort("Калибровка прервана: камера отключена", stop_board=True)
                 return
+            if self._series_dir is not None:
+                self._finish_photo_series("Серия прервана: камера отключена")
+                return
             self._stop_video(restore_photo=True)
             self.camera_status.setText("Камера отключена")
             self._update_camera_controls()
@@ -516,12 +583,14 @@ class MainWindow(QMainWindow):
 
     def _update_camera_controls(self):
         calibrating = self.calibration.active
-        self.cameras.setEnabled(self._has_cameras and not calibrating)
-        can_use = self._camera_ready and not self._capturing and not calibrating
+        busy = calibrating or self._series_dir is not None
+        self.cameras.setEnabled(self._has_cameras and not busy)
+        can_use = self._camera_ready and not self._capturing and not busy
         self.take_photo.setEnabled(can_use)
-        self.toggle_video.setEnabled((self._video_active or can_use) and not calibrating)
+        self.toggle_video.setEnabled((self._video_active or can_use) and not busy)
         self.toggle_video.setText("Выключить видео" if self._video_active else "Включить видео")
-        self.save_photo.setEnabled(not calibrating and not self.photo.image().isNull())
+        self.save_photo.setEnabled(not busy and not self.photo.image().isNull())
+        self.save_series.setEnabled(can_use)
         self._update_calibration_button()
 
     def _stop_video(self, *, restore_photo: bool = False):
@@ -546,6 +615,28 @@ class MainWindow(QMainWindow):
     def _show_video_frame(self, image: QImage):
         if self._video_active:
             self.photo.set_image(image)
+            if self._series_dir is not None:
+                self._last_photo = image
+                next_index = self._series_saved + 1
+                path = self._series_dir / f"{next_index}.png"
+                future = self._save_pool.submit(_save_png, image, path)
+                self._series_futures.append((path, future))
+                self._series_saved = next_index
+                if self._series_saved >= SERIES_PHOTO_COUNT:
+                    self._series_timer.stop()
+                    failed_path = next(
+                        (saved_path for saved_path, fut in self._series_futures if not fut.result()),
+                        None,
+                    )
+                    if failed_path is not None:
+                        self._finish_photo_series(f"Серия прервана: не удалось сохранить {failed_path.name}")
+                    else:
+                        folder = f"{self._photo_dir.name}/{self._series_dir.name}"
+                        self._finish_photo_series(f"Серия сохранена ({self._series_saved} фото): {folder}")
+                    return
+                self._series_timer.start()
+                self.camera_status.setText(f"Серия фото: {self._series_saved}/{SERIES_PHOTO_COUNT}…")
+                return
             if not self.calibration.active and not self.save_photo.isEnabled():
                 self._update_camera_controls()
 
@@ -563,6 +654,15 @@ class MainWindow(QMainWindow):
         self.camera_status.setText(f"Снимок сделан в {datetime.now():%H:%M:%S}")
         self._update_camera_controls()
 
+    @staticmethod
+    def _unique_path(directory: Path, stem: str, suffix: str = "") -> Path:
+        path = directory / f"{stem}{suffix}"
+        index = 1
+        while path.exists():
+            path = directory / f"{stem}_{index}{suffix}"
+            index += 1
+        return path
+
     def _save_photo(self):
         image = self.photo.image()
         if image.isNull():
@@ -572,28 +672,71 @@ class MainWindow(QMainWindow):
         except OSError:
             self.camera_status.setText("Не удалось сохранить фото")
             return
-        stem = f"photo_{datetime.now():%Y%m%d_%H%M%S}"
-        path = self._photo_dir / f"{stem}.png"
-        index = 1
-        while path.exists():
-            path = self._photo_dir / f"{stem}_{index}.png"
-            index += 1
-        if image.save(str(path)):
+        path = self._unique_path(self._photo_dir, f"photo_{datetime.now():%Y%m%d_%H%M%S}", ".png")
+        if _save_png(image, path):
             self.camera_status.setText(f"Фото сохранено: {self._photo_dir.name}/{path.name}")
         else:
             self.camera_status.setText("Не удалось сохранить фото")
+
+    def _start_photo_series(self):
+        if self._series_dir is not None or self.calibration.active or not self._camera_ready or self._capturing:
+            return
+        restore_video = self._video_active
+        if not self._video_active:
+            if not self.camera.set_video_enabled(True):
+                return
+            self._video_active = True
+        series_dir = self._unique_path(self._photo_dir, f"frames_{datetime.now():%Y%m%d_%H%M%S}")
+        try:
+            series_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            if not restore_video:
+                self._stop_video(restore_photo=True)
+            self.camera_status.setText("Не удалось создать папку для серии фото")
+            self._update_camera_controls()
+            return
+        self._series_dir = series_dir
+        self._series_saved = 0
+        self._series_restore_video = restore_video
+        self.camera_status.setText(f"Серия фото: 0/{SERIES_PHOTO_COUNT}…")
+        self._update_camera_controls()
+        self._series_timer.start()
+
+    def _on_series_timeout(self):
+        if self._series_dir is not None:
+            self._finish_photo_series("Серия прервана: камера не передала кадр")
+
+    def _finish_photo_series(self, status: str):
+        self._series_timer.stop()
+        for _, fut in self._series_futures:
+            if not fut.done() and not fut.cancel():
+                fut.result()
+        self._series_futures.clear()
+        self._series_dir = None
+        self._series_saved = 0
+        if not self._series_restore_video:
+            self._stop_video(restore_photo=True)
+        self._series_restore_video = False
+        self.camera_status.setText(status)
+        self._update_camera_controls()
 
     def _camera_error(self, message: str):
         self._capturing = False
         if self.calibration.active:
             self.calibration.abort(f"Калибровка прервана: {message}", stop_board=True)
             return
+        if self._series_dir is not None:
+            self._finish_photo_series(f"Серия прервана: {message}")
+            return
         self._stop_video(restore_photo=True)
         self.camera_status.setText(message)
         self._update_camera_controls()
 
     def _start_calibration(self):
-        if not self.calibration.can_start(camera_ready=self._camera_ready, capturing=self._capturing):
+        if self._series_dir is not None or not self.calibration.can_start(
+            camera_ready=self._camera_ready,
+            capturing=self._capturing,
+        ):
             return
         restore_video = self._video_active
         if not self._video_active:
@@ -617,7 +760,13 @@ class MainWindow(QMainWindow):
         self._update_camera_controls()
 
     def closeEvent(self, event):
+        self._series_timer.stop()
+        for _, fut in self._series_futures:
+            fut.cancel()
+        self._series_futures.clear()
+        self._series_dir = None
         self.calibration.close()
         self.camera.close()
         self.board.disconnect_port()
+        self._save_pool.shutdown(wait=True)
         super().closeEvent(event)
