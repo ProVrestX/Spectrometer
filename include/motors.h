@@ -5,9 +5,10 @@
 #include <AccelStepper.h>
 #include "QuadEncoder.h"
 
-// --- Пины концевых выключателей призмы (у моторов матрицы концевиков нет) ---
+// --- Пины концевых выключателей ---
 const int PRISM_MIN_SWITCH = 4;
 const int PRISM_MAX_SWITCH = 5;
+const int MATRIX_MIN_SWITCH = 6;
 
 // --- Пины управления драйверами ---
 const int PRISM_MOTOR_MS = 7;
@@ -39,13 +40,17 @@ const int MATRIX_Y_DIR = 31;
 #define PRISM_MS_FINE               1     // Дробный микрошаг мотора призмы (состояние пина MS = 1)
 #define PRISM_MS_MULTIPLIER         16L   // Множитель шагов призмы при MS1=MS2=MS3=1 (дробление 1/16 шага)
 
+// --- Автоотключение драйверов при простое ---
+#define MOTOR_IDLE_DISABLE_MS       200UL // Задержка отключения EN после остановки мотора (мс; 0 = сразу)
+#define DRIVER_WAKEUP_US            5U    // Пауза после включения EN перед первым импульсом STEP (мкс)
+
 // --- Скорости и ускорения по умолчанию ---
 #define PRISM_DEFAULT_SPEED         1000.0f // Максимальная скорость мотора призмы по умолчанию (шаг/с)
 #define PRISM_DEFAULT_ACCEL         5000.0f // Ускорение мотора призмы по умолчанию (шаг/с^2)
-#define MATRIX_X_DEFAULT_SPEED      2000.0f // Максимальная скорость мотора матрицы X по умолчанию (шаг/с)
-#define MATRIX_X_DEFAULT_ACCEL      1000.0f // Ускорение мотора матрицы X по умолчанию (шаг/с^2)
-#define MATRIX_Y_DEFAULT_SPEED      2000.0f // Максимальная скорость мотора матрицы Y по умолчанию (шаг/с)
-#define MATRIX_Y_DEFAULT_ACCEL      1000.0f // Ускорение мотора матрицы Y по умолчанию (шаг/с^2)
+#define MATRIX_X_DEFAULT_SPEED      500.0f // Максимальная скорость мотора матрицы X по умолчанию (шаг/с)
+#define MATRIX_X_DEFAULT_ACCEL      5000.0f // Ускорение мотора матрицы X по умолчанию (шаг/с^2)
+#define MATRIX_Y_DEFAULT_SPEED      500.0f // Максимальная скорость мотора матрицы Y по умолчанию (шаг/с)
+#define MATRIX_Y_DEFAULT_ACCEL      5000.0f // Ускорение мотора матрицы Y по умолчанию (шаг/с^2)
 
 // --- Параметры автоотъезда от концевых выключателей ---
 #define LIMIT_BACKOFF_SPEED         500.0f // Скорость автоотъезда от концевого выключателя (шаг/с)
@@ -53,11 +58,26 @@ const int MATRIX_Y_DIR = 31;
 #define LIMIT_BACKOFF_CLEAR_MS      50UL  // Время доезда после размыкания концевика для защиты от дребезга (мс)
 
 // --- Параметры поиска нуля призмы (HOME) ---
-#define HOMING_APPROACH_SPEED       (-1000.0f) // Скорость поиска концевика MIN (шаг/с)
-#define HOMING_APPROACH_TIMEOUT_MS  15000UL   // Таймаут движения к концевику MIN при поиске нуля (мс)
+#define HOMING_APPROACH_SPEED       (-1500.0f) // Скорость поиска концевика MIN (шаг/с)
+#define HOMING_APPROACH_TIMEOUT_MS  20000UL   // Таймаут движения к концевику MIN при поиске нуля (мс)
 #define HOMING_FINE_SPEED           500.0f    // Скорость точного доезда до первого тика энкодера (шаг/с)
 #define HOMING_FINE_TIMEOUT_MS      3000UL    // Таймаут точного доезда до первого тика энкодера (мс)
 #define HOMING_TARGET_ENC_POS       1L        // Целевая позиция энкодера перед финальным обнулением (тики)
+
+// --- Параметры позиционирования призмы по энкодеру (SETPE / MOVPE) ---
+#define PRISM_ENC_FINE_ZONE         1L      // Зона перехода на микрошаг 1/16 при приближении к цели (тики)
+#define PRISM_ENC_FINE_SPEED        500.0f  // Скорость точного доезда в зоне микрошага (шаг/с)
+#define PRISM_ENC_STALL_TIMEOUT_MS  2000UL  // Таймаут отсутствия изменения энкодера при движении (мс)
+
+// --- Программные пределы перемещения матрицы ---
+#define MATRIX_POS_MIN                     0L         // Минимальная позиция матрицы (у концевика, шаги)
+#define MATRIX_POS_MAX                     7400L      // Максимальная позиция матрицы (шаги)
+
+// --- Параметры поиска нуля матрицы (HOMEM) ---
+#define MATRIX_HOMING_APPROACH_SPEED       (-2000.0f) // Скорость поиска концевика матрицы (отрицательное направление, шаг/с)
+#define MATRIX_HOMING_APPROACH_TIMEOUT_MS  15000UL    // Таймаут движения к концевику матрицы при поиске нуля (мс)
+#define MATRIX_LIMIT_BACKOFF_SPEED         1000.0f    // Скорость отъезда от концевика матрицы (положительное направление, шаг/с)
+#define MATRIX_LIMIT_BACKOFF_STEPS         500L      // Отъезд от концевика матрицы после его размыкания (шаги)
 
 // --- Целевые оси ---
 enum {
@@ -81,12 +101,15 @@ void motor_stop(void);
 void motor_emergency_stop(void);
 void motor_update(void);
 
-// --- Поиск нуля (только для призмы, у матрицы концевиков нет) ---
+// --- Поиск нуля ---
 bool motor_home_prism(void);
+bool motor_home_matrix(void);
 
 // --- Управление движением и параметрами ---
 void motor_set_step(int stp_index, long target);
 void motor_move_step(int stp_index, long delta);
+void motor_set_encoder(long target);
+void motor_move_encoder(long delta);
 void motor_zero(int stp_index);
 void motor_set_speed(int stp_index, float speed);
 void motor_set_accel(int stp_index, float accel);
@@ -99,5 +122,6 @@ float motor_get_speed(int stp_index);
 long motor_get_encoder(void);
 int motor_check_switch_min(void);
 int motor_check_switch_max(void);
+int motor_check_switch_matrix_min(void);
 
 #endif // MOTORS_H

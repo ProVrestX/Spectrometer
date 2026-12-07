@@ -13,7 +13,7 @@ typedef struct {
     const char *text_help;
 } Cmd_t;
 
-#define CMD_COUNT 21 // Общее количество зарегистрированных текстовых команд
+#define CMD_COUNT 24 // Общее количество зарегистрированных текстовых команд
 
 // extern Cmd_t commands[CMD_COUNT];
 

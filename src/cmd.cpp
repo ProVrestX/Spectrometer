@@ -25,6 +25,8 @@ static void cmd_init(char *args, void *context);
 static void cmd_pos(char *args, void *context);
 static void cmd_set(char *args, void *context);
 static void cmd_move(char *args, void *context);
+static void cmd_set_enc(char *args, void *context);
+static void cmd_move_enc(char *args, void *context);
 static void cmd_zero(char *args, void *context);
 static void cmd_speed(char *args, void *context);
 static void cmd_accel(char *args, void *context);
@@ -42,8 +44,10 @@ static Cmd_t commands[CMD_COUNT] = {
     {"INIT",   cmd_init,     NULL,               "Init motors and encoder"},
     {"POS?",   cmd_pos,      NULL,               "Read prism encoder and stepper position"},
     {"SETP",   cmd_set,      (void *)STP_PRISM,  "Set absolute prism position (steps)"},
+    {"SETPE",  cmd_set_enc,  NULL,               "Set absolute prism position by encoder (ticks)"},
     {"SETM",   cmd_set,      (void *)STP_MATRIX, "Set absolute matrix X and Y position (steps)"},
     {"MOVP",   cmd_move,     (void *)STP_PRISM,  "Move prism relative (steps)"},
+    {"MOVPE",  cmd_move_enc, NULL,               "Move prism relative by encoder (ticks)"},
     {"MOVM",   cmd_move,     (void *)STP_MATRIX, "Move matrix X and Y relative (steps)"},
     {"ZEROP",  cmd_zero,     (void *)STP_PRISM,  "Zero prism motor and encoder position"},
     {"ZEROM",  cmd_zero,     (void *)STP_MATRIX, "Zero matrix X and Y motor positions"},
@@ -54,8 +58,9 @@ static Cmd_t commands[CMD_COUNT] = {
     {"RUN",    cmd_run,      NULL,               "Enable (1) or disable (0) motor drivers"},
     {"STOP",   cmd_stop,     NULL,               "Emergency stop all motors and disable drivers"},
     {"MS",     cmd_ms,       NULL,               "Set prism microstep pin (0/1)"},
-    {"SW?",    cmd_switches, NULL,               "Read prism MIN and MAX limit switches"},
-    {"HOME",   cmd_home,     NULL,               "Home prism using MIN limit switch"},
+    {"SW?",    cmd_switches, NULL,               "Read prism and matrix limit switches"},
+    {"HOME",   cmd_home,     (void *)STP_PRISM,  "Home prism using MIN limit switch"},
+    {"HOMEM",  cmd_home,     (void *)STP_MATRIX, "Home matrix using MATRIX_MIN limit switch"},
     {"PING",   cmd_ping,     NULL,               "Reply with ping"},
     {"HELP",   cmd_help,     NULL,               "Print help"}
 };
@@ -160,15 +165,16 @@ static void cmd_read(char *args, void *context) {
     long y_pos = motor_get_step(STP_Y);
     int min_sw = motor_check_switch_min();
     int max_sw = motor_check_switch_max();
+    int mat_sw = motor_check_switch_matrix_min();
 
     mesg_len = snprintf(
         mesg,
         sizeof(mesg),
-        "P=%ld (ENC=%ld, spd=%.1f), X=%ld (spd=%.1f), Y=%ld (spd=%.1f), RUN=%d, SW_MIN=%d, SW_MAX=%d\r\n",
+        "P=%ld (ENC=%ld, spd=%.1f), X=%ld (spd=%.1f), Y=%ld (spd=%.1f), RUN=%d, SW_MIN=%d, SW_MAX=%d, SW_MAT=%d\r\n",
         p_pos, enc, motor_get_speed(STP_PRISM),
         x_pos, motor_get_speed(STP_X),
         y_pos, motor_get_speed(STP_Y),
-        run_flag, min_sw, max_sw
+        run_flag, min_sw, max_sw, mat_sw
     );
     if (mesg_len > 0) {
         Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
@@ -230,6 +236,38 @@ static void cmd_move(char *args, void *context) {
     motor_move_step(stp_index, value);
 
     mesg_len = snprintf(mesg, sizeof(mesg), "Move %s delta = %ld\r\n", axis_name(stp_index), value);
+    if (mesg_len > 0) {
+        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
+    }
+}
+
+// --------------------------------------------------------------------------
+static void cmd_set_enc(char *args, void *context) {
+    (void)context;
+    long value = 0;
+    if (!parse_long_arg(args, &value)) {
+        return;
+    }
+
+    motor_set_encoder(value);
+
+    mesg_len = snprintf(mesg, sizeof(mesg), "Set Prism encoder target = %ld\r\n", value);
+    if (mesg_len > 0) {
+        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
+    }
+}
+
+// --------------------------------------------------------------------------
+static void cmd_move_enc(char *args, void *context) {
+    (void)context;
+    long value = 0;
+    if (!parse_long_arg(args, &value)) {
+        return;
+    }
+
+    motor_move_encoder(value);
+
+    mesg_len = snprintf(mesg, sizeof(mesg), "Move Prism encoder delta = %ld\r\n", value);
     if (mesg_len > 0) {
         Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
     }
@@ -343,8 +381,9 @@ static void cmd_switches(char *args, void *context) {
 
     int min_sw = motor_check_switch_min();
     int max_sw = motor_check_switch_max();
+    int mat_sw = motor_check_switch_matrix_min();
 
-    mesg_len = snprintf(mesg, sizeof(mesg), "SW_MIN=%d, SW_MAX=%d\r\n", min_sw, max_sw);
+    mesg_len = snprintf(mesg, sizeof(mesg), "SW_MIN=%d, SW_MAX=%d, SW_MAT=%d\r\n", min_sw, max_sw, mat_sw);
     if (mesg_len > 0) {
         Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
     }
@@ -353,15 +392,26 @@ static void cmd_switches(char *args, void *context) {
 // --------------------------------------------------------------------------
 static void cmd_home(char *args, void *context) {
     (void)args;
-    (void)context;
+    int stp_index = (int)(intptr_t)context;
 
-    Serial.println("Homing prism...");
-    if (motor_home_prism()) {
-        Serial.println("Prism homing complete.");
-    } else if (!run_flag) {
-        Serial.println("Prism homing stopped.");
+    if (stp_index == STP_MATRIX) {
+        Serial.println("Homing matrix...");
+        if (motor_home_matrix()) {
+            Serial.println("Matrix homing complete.");
+        } else if (!run_flag) {
+            Serial.println("Matrix homing stopped.");
+        } else {
+            Serial.println("ERROR: Matrix homing timeout.");
+        }
     } else {
-        Serial.println("ERROR: Prism homing timeout.");
+        Serial.println("Homing prism...");
+        if (motor_home_prism()) {
+            Serial.println("Prism homing complete.");
+        } else if (!run_flag) {
+            Serial.println("Prism homing stopped.");
+        } else {
+            Serial.println("ERROR: Prism homing timeout.");
+        }
     }
 }
 
