@@ -24,6 +24,8 @@ VIDEO_FRAME_INTERVAL_S = 1.0 / VIDEO_FPS
 PREFERRED_PIXEL_FORMAT = QVideoFrameFormat.PixelFormat.Format_YUYV
 
 
+# --- Выбор формата и устройства ---
+
 def _select_camera_format(formats: Sequence[QCameraFormat]) -> QCameraFormat | None:
     """Pick the highest-resolution uncompressed YUYV format if available."""
     yuyv = [fmt for fmt in formats if fmt.pixelFormat() == PREFERRED_PIXEL_FORMAT]
@@ -66,6 +68,8 @@ class CameraController(QObject):
         self._capture_timer = QTimer(self)
         self._capture_timer.setSingleShot(True)
         self._capture_timer.timeout.connect(self._on_capture_timeout)
+
+    # --- Управление камерой и съёмкой ---
 
     def devices(self) -> list[CameraDevice]:
         return [
@@ -164,6 +168,8 @@ class CameraController(QObject):
         if image_capture is not None:
             image_capture.deleteLater()
         self._update_ready()
+
+    # --- Обработка событий Qt Multimedia ---
 
     def _replace_image_capture(self) -> None:
         previous = self._image_capture

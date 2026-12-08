@@ -9,6 +9,8 @@ IDENTITY = "Lab_ust_Spectrometer interface v. 1.0 (C) 2026"
 LONG_MAX = (1 << 31) - 1
 MAX_MOVE_DELTA = LONG_MAX // 16
 
+# --- Команды ---
+
 _NO_ARGUMENT = {"*IDN?", "POS?", "READ?", "HOME", "HOMEM", "STOP", "INIT"}
 _ARGUMENT_LIMITS = {
     "MOVP": (-MAX_MOVE_DELTA, MAX_MOVE_DELTA),
@@ -68,6 +70,8 @@ def encode_command(command: str, value: int | None = None) -> bytes:
         raise ValueError(f"Для {command} требуется целое число от {minimum} до {maximum}.")
     return f"{command} {value}\n".encode("ascii")
 
+
+# --- Разбор ответов платы ---
 
 _INTEGER = r"-?[0-9]{1,10}"
 _SPEED = r"[0-9]{1,12}\.[0-9]"
@@ -158,6 +162,8 @@ def parse_line(line: str) -> Message:
         return Message("reply_error", text)
     return Message("unknown", text)
 
+
+# --- Сборка строк из потока байт ---
 
 class LineFramer:
     """Assemble complete CR/LF delimited lines across arbitrary serial reads."""

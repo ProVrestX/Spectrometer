@@ -125,6 +125,8 @@ class BoardSerial(QObject):
     def acceleration(self) -> int | None:
         return self._acceleration
 
+    # --- Подключение и отправка команд ---
+
     def connect_port(self, name: str) -> bool:
         if self._connection != "disconnected":
             return self._reject("Последовательный порт уже открыт.")
@@ -222,6 +224,8 @@ class BoardSerial(QObject):
         if accepted != len(wire) and self._connection != "disconnected":
             self._close(f"Не удалось отправить {pending.command}. {self._port.errorString()}", "ERROR")
         return self._connection != "disconnected"
+
+    # --- Приём и разбор сообщений ---
 
     def _receive(self) -> None:
         dropped = self._framer.dropped_lines
@@ -334,6 +338,8 @@ class BoardSerial(QObject):
             self._start_checks("verify", _SNAPSHOT)
         else:
             self._update_activity()
+
+    # --- Состояние и таймауты ---
 
     def _command_timeout(self) -> None:
         pending = self._pending

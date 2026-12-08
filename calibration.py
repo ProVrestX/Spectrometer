@@ -1,4 +1,9 @@
-"""Automated spectrometer calibration workflow."""
+"""Автоматическая калибровка спектрометра.
+
+Последовательность шагов:
+HOME -> MS 0 -> SPEEDP -> ACCELP -> RUN 1 -> SETP 7000
+-> MS 1 -> ожидание свежего кадра -> MOVP 10000 (сохранение кадров каждые 7 тиков) -> RUN 0.
+"""
 
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +23,19 @@ CALIBRATION_START_POS = 7000
 CALIBRATION_TARGET = 10000
 CALIBRATION_POS_STEP = 7
 CALIBRATION_FRAME_TIMEOUT_MS = 5000
+
+_STAGE_STATUS = {
+    "homing": "Калибровка: поиск нуля…",
+    "homing_verify": "Калибровка: поиск нуля…",
+    "preposition_ms": "Калибровка: настройка параметров…",
+    "ms": "Калибровка: настройка параметров…",
+    "speed": "Калибровка: настройка параметров…",
+    "accel": "Калибровка: настройка параметров…",
+    "run_on": "Калибровка: настройка параметров…",
+    "prepositioning": f"Калибровка: переход в стартовую позицию {CALIBRATION_START_POS}…",
+    "wait_preposition_idle": f"Калибровка: переход в стартовую позицию {CALIBRATION_START_POS}…",
+    "wait_start_frame": "Калибровка: ожидание стартового кадра…",
+}
 
 
 class CalibrationController(QObject):
@@ -59,17 +77,9 @@ class CalibrationController(QObject):
     def board_status(self) -> str:
         if not self._active:
             return ""
-        if self._stage in {"homing", "homing_verify"}:
-            return "Калибровка: поиск нуля…"
-        if self._stage in {"preposition_ms", "ms", "speed", "accel", "run_on"}:
-            return "Калибровка: настройка параметров…"
-        if self._stage in {"prepositioning", "wait_preposition_idle"}:
-            return f"Калибровка: переход в стартовую позицию {CALIBRATION_START_POS}…"
-        if self._stage == "wait_start_frame":
-            return "Калибровка: ожидание стартового кадра…"
         if self._stage == "moving":
             return f"Калибровка: движение к {CALIBRATION_TARGET} (сохранено фото: {self._saved_count})"
-        return "Калибровка: выключение драйверов…"
+        return _STAGE_STATUS.get(self._stage or "", "Калибровка: выключение драйверов…")
 
     def can_start(self, *, camera_ready: bool, capturing: bool) -> bool:
         return (
