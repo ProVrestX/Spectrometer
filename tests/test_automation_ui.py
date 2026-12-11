@@ -1,0 +1,79 @@
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtWidgets import QApplication
+
+from main_window import MainWindow, WavelengthCalibration
+
+
+class WavelengthConversionTests(unittest.TestCase):
+    def test_inverts_center_wavelength_on_working_branch(self):
+        calibration = WavelengthCalibration(1279, 62.265315, 843.4678523, -0.68885538, -0.000024993)
+        for ticks in (0, 100, 400, 900):
+            with self.subTest(ticks=ticks):
+                wavelength = calibration.frame_wavelengths_nm(ticks)[1]
+                self.assertEqual(calibration.encoder_for_center(wavelength), ticks)
+        with self.assertRaises(ValueError):
+            calibration.encoder_for_center(999)
+
+
+class AutomationUITests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.qt = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.window = MainWindow()
+        self.addCleanup(self.window.close)
+        self.folder = TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.window._photo_dir = Path(self.folder.name)
+        self.window.board._connection = "connected"
+        self.window._camera_ready_changed(True)
+
+    def test_calibration_passes_entered_range_and_locks_manual_controls(self):
+        window = self.window
+        window.calibration_from.setText("120")
+        window.calibration_to.setText("100")
+        window.calibration_step.setText("7")
+        with patch.object(window.camera, "set_video_enabled", return_value=True), patch.object(
+            window.board, "send", return_value=True
+        ) as send:
+            window.calibrate.click()
+            self.assertTrue(window.calibration.active)
+            self.assertEqual(window.calibration._positions, [120, 113, 106, 100])
+            self.assertFalse(window.autofocus.isEnabled())
+            self.assertFalse(window.home.isEnabled())
+            self.assertTrue(window.stop.isEnabled())
+            window.stop.click()
+            self.assertFalse(window.calibration.active)
+            self.assertEqual([call.args for call in send.call_args_list], [("STOP", None), ("STOP",)])
+
+    def test_spectrum_passes_nm_boundaries_and_frame_count(self):
+        window = self.window
+        wavelength = window._wavelength_calibration.frame_wavelengths_nm
+        window.spectrum_from.setText(f"{wavelength(100)[1]:.3f}")
+        window.spectrum_to.setText(f"{wavelength(115)[1]:.3f}")
+        window.spectrum_step.setText("8")
+        window.spectrum_frames.setText("4")
+        with patch.object(window.camera, "set_video_enabled", return_value=True), patch.object(
+            window.calibration, "start", return_value=False
+        ) as start:
+            window.measure_spectrum.click()
+            start.assert_called_once_with(window._photo_dir, 100, 115, 8, frames_per_position=4, measurement=True)
+
+    def test_autofocus_button_passes_matrix_limits(self):
+        window = self.window
+        window.focus_from.setText("1500")
+        window.focus_to.setText("3000")
+        window.focus_step.setText("125")
+        with patch.object(window.camera, "set_video_enabled", return_value=True), patch.object(
+            window.focus, "start", return_value=False
+        ) as start:
+            window.autofocus.click()
+            start.assert_called_once_with(1500, 3000, 125)

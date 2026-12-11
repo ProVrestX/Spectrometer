@@ -1,41 +1,84 @@
-"""Автоматическая калибровка спектрометра.
+﻿"""Съёмка калибровки и спектра с остановкой призмы по энкодеру."""
 
-Последовательность шагов:
-HOME -> MS 0 -> SPEEDP -> ACCELP -> RUN 1 -> SETP 7000
--> MS 1 -> ожидание свежего кадра -> MOVP 10000 (сохранение кадров каждые 7 тиков) -> RUN 0.
-"""
-
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
+import json
 from pathlib import Path
 
+import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QImage
 
+from board_protocol import MAX_MOVE_DELTA
 from board_serial import BoardSerial
 from camera import CameraController
+from sum_photos import _write_png_rgb16
 
 
-CALIBRATION_PREPOSITION_MS = 0
-CALIBRATION_MS = 1
-CALIBRATION_SPEED = 1000
-CALIBRATION_ACCEL = 5000
-CALIBRATION_START_POS = 7000
-CALIBRATION_TARGET = 10000
-CALIBRATION_POS_STEP = 7
-CALIBRATION_FRAME_TIMEOUT_MS = 5000
+MAX_SCAN_POSITIONS = 10_000
+MAX_FRAMES_PER_POSITION = 256
+POSITION_TOLERANCE = 1  # SETPE может пересечь цель на микрошаге.
+POSITION_TIMEOUT_MS = 120_000
+VERIFY_TIMEOUT_MS = 5_000
+SETTLE_MS = 180
+FRAME_TIMEOUT_MS = 5_000
 
-_STAGE_STATUS = {
-    "homing": "Калибровка: поиск нуля…",
-    "homing_verify": "Калибровка: поиск нуля…",
-    "preposition_ms": "Калибровка: настройка параметров…",
-    "ms": "Калибровка: настройка параметров…",
-    "speed": "Калибровка: настройка параметров…",
-    "accel": "Калибровка: настройка параметров…",
-    "run_on": "Калибровка: настройка параметров…",
-    "prepositioning": f"Калибровка: переход в стартовую позицию {CALIBRATION_START_POS}…",
-    "wait_preposition_idle": f"Калибровка: переход в стартовую позицию {CALIBRATION_START_POS}…",
-    "wait_start_frame": "Калибровка: ожидание стартового кадра…",
-}
+
+def scan_positions(start: int, end: int, step: int) -> list[int]:
+    """Build an inclusive sequence without allocating an unchecked range."""
+    if any(type(value) is not int for value in (start, end, step)):
+        raise ValueError("Начало, конец и шаг должны быть целыми тиками энкодера.")
+    if not -MAX_MOVE_DELTA <= min(start, end) <= max(start, end) <= MAX_MOVE_DELTA:
+        raise ValueError(f"Границы должны лежать в диапазоне от {-MAX_MOVE_DELTA} до {MAX_MOVE_DELTA} тиков.")
+    if not 1 <= step <= MAX_MOVE_DELTA:
+        raise ValueError(f"Шаг должен быть от 1 до {MAX_MOVE_DELTA} тиков.")
+    distance = abs(end - start)
+    if 1 + (distance + step - 1) // step > MAX_SCAN_POSITIONS:
+        raise ValueError(f"Предел за один запуск — {MAX_SCAN_POSITIONS} позиций. Увеличьте шаг.")
+    direction = 1 if end >= start else -1
+    positions = list(range(start, end + direction, step * direction))
+    if positions[-1] != end:
+        positions.append(end)
+    return positions
+
+
+def _rgb16(image: QImage) -> np.ndarray:
+    frame = image.convertToFormat(QImage.Format.Format_RGBX64)
+    if frame.isNull():
+        raise ValueError("не удалось преобразовать кадр в RGB16")
+    pixels = np.ndarray(
+        (frame.height(), frame.width(), 4),
+        dtype=np.uint16,
+        buffer=frame.constBits(),
+        strides=(frame.bytesPerLine(), 8, 2),
+    )
+    return pixels[:, :, :3].astype(np.uint32)
+
+
+def _save_position(path: Path, image: QImage | np.ndarray, count: int, manifest: dict) -> None:
+    temporary_image = path.with_suffix(".png.tmp")
+    manifest_path = path.parent / "positions.json"
+    temporary_manifest = path.parent / "positions.json.tmp"
+    try:
+        if isinstance(image, QImage):
+            if not image.save(str(temporary_image), "PNG"):
+                raise OSError(f"Не удалось сохранить {path.name}")
+        else:
+            rgb16 = ((image + count // 2) // count).astype(">u2")
+            height, width, _ = rgb16.shape
+            _write_png_rgb16(temporary_image, width, height, rgb16.tobytes())
+        temporary_manifest.write_text(
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        temporary_image.replace(path)
+        try:
+            temporary_manifest.replace(manifest_path)
+        except OSError:
+            path.unlink(missing_ok=True)
+            raise
+    finally:
+        temporary_image.unlink(missing_ok=True)
+        temporary_manifest.unlink(missing_ok=True)
 
 
 class CalibrationController(QObject):
@@ -47,39 +90,54 @@ class CalibrationController(QObject):
     def __init__(self, board: BoardSerial, camera: CameraController, parent: QObject | None = None):
         super().__init__(parent)
         self._board = board
-        self._camera = camera
         self._active = False
-        self._stage: str | None = None
-        self._photo_dir: Path | None = None
+        self._stage = ""
+        self._expected = ""
+        self._measurement = False
+        self._positions: list[int] = []
+        self._records: list[dict] = []
+        self._frames_per_position = 1
         self._output_dir: Path | None = None
-        self._next_pos = 0
-        self._saved_count = 0
-        self._frame = QImage()
+        self._accumulator: np.ndarray | None = None
+        self._frame_count = 0
+        self._discard_frame = False
+        self._actual_position = 0
+        self._write_task: Future | None = None
+        self._current_record: dict | None = None
+        self._save_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spectrometer-scan")
 
-        self._frame_timer = QTimer(self)
-        self._frame_timer.setSingleShot(True)
-        self._frame_timer.setInterval(CALIBRATION_FRAME_TIMEOUT_MS)
-        self._frame_timer.timeout.connect(self._on_frame_timeout)
-
-        self._board.connection_changed.connect(self._on_connection_changed)
-        self._board.activity_changed.connect(self._on_activity_changed)
-        self._board.command_completed.connect(self._on_command_completed)
-        self._board.position_changed.connect(self._on_position_changed)
-        self._board.target_reached.connect(self._on_target_reached)
-        self._board.limit_event.connect(self._on_limit_event)
-        self._camera.video_frame_received.connect(self._on_video_frame)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._on_timer)
+        board.connection_changed.connect(self._on_connection_changed)
+        board.activity_changed.connect(self._on_activity_changed)
+        board.command_completed.connect(self._on_command_completed)
+        board.target_reached.connect(self._on_target_reached)
+        board.limit_event.connect(self._on_limit_event)
+        camera.video_frame_received.connect(self._on_video_frame)
 
     @property
     def active(self) -> bool:
         return self._active
 
     @property
+    def mode_label(self) -> str:
+        return "Измерение спектра" if self._measurement else "Калибровка"
+
+    @property
     def board_status(self) -> str:
         if not self._active:
             return ""
-        if self._stage == "moving":
-            return f"Калибровка: движение к {CALIBRATION_TARGET} (сохранено фото: {self._saved_count})"
-        return _STAGE_STATUS.get(self._stage or "", "Калибровка: выключение драйверов…")
+        if self._stage in {"prepare", "verify_stop"}:
+            detail = "остановка предыдущего движения"
+        elif self._stage in {"home", "verify_home"}:
+            detail = "поиск нуля призмы"
+        elif self._stage == "run_off":
+            detail = "выключение драйверов"
+        else:
+            index = len(self._records)
+            detail = f"позиция {index + 1}/{len(self._positions)} ({self._positions[index]} тиков)"
+        return f"{self.mode_label}: {detail}…"
 
     def can_start(self, *, camera_ready: bool, capturing: bool) -> bool:
         return (
@@ -90,195 +148,259 @@ class CalibrationController(QObject):
             and not self._active
         )
 
-    def start(self, photo_dir: Path) -> bool:
+    def start(
+        self,
+        photo_dir: Path,
+        start: int,
+        end: int,
+        step: int,
+        *,
+        frames_per_position: int = 1,
+        measurement: bool = False,
+    ) -> bool:
         if self._active or self._board.connection != "connected" or self._board.activity != "idle":
             return False
-
-        stem = f"calibration_{datetime.now():%Y%m%d_%H%M%S}"
-        output_dir = photo_dir / stem
-        index = 1
-        while output_dir.exists():
-            output_dir = photo_dir / f"{stem}_{index}"
-            index += 1
+        self._measurement = measurement
         try:
-            output_dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            self.camera_status_changed.emit("Не удалось создать папку калибровки")
+            positions = scan_positions(start, end, step)
+            if measurement and (type(frames_per_position) is not int or not 1 <= frames_per_position <= MAX_FRAMES_PER_POSITION):
+                raise ValueError(f"Число кадров на позицию — от 1 до {MAX_FRAMES_PER_POSITION}.")
+            output = self._make_output_dir(photo_dir)
+        except (OSError, ValueError) as error:
+            self.camera_status_changed.emit(f"{self.mode_label}: {error}")
             return False
 
         self._active = True
-        self._stage = "homing"
-        self._photo_dir = photo_dir
-        self._output_dir = output_dir
-        self._next_pos = 0
-        self._saved_count = 0
-        self._frame = QImage()
-
-        folder = f"{photo_dir.name}/{output_dir.name}"
-        self.camera_status_changed.emit(f"Калибровка: {folder}")
-        self.log_message.emit("INFO", f"Запущена калибровка в {folder}")
+        self._stage = "prepare"
+        self._positions = positions
+        self._records = []
+        self._frames_per_position = frames_per_position if measurement else 1
+        self._output_dir = output
+        self._accumulator = None
+        self._frame_count = 0
+        self.camera_status_changed.emit(f"{self.mode_label}: {output.parent.name}/{output.name}")
+        self.log_message.emit("INFO", f"{self.mode_label}: {start} → {end} тиков, {len(positions)} позиций")
         self.active_changed.emit(True)
-        self.board_status_changed.emit(self.board_status)
+        return self._send("prepare", "STOP")
 
-        if not self._board.send("HOME"):
-            self._finish("Калибровка прервана: не удалось отправить HOME", level="ERROR")
-            return False
-        return True
+    def _make_output_dir(self, photo_dir: Path) -> Path:
+        prefix = "spectrum" if self._measurement else "calibration"
+        stem = f"{prefix}_{datetime.now():%Y%m%d_%H%M%S}"
+        photo_dir.mkdir(parents=True, exist_ok=True)
+        output = photo_dir / stem
+        index = 1
+        while True:
+            try:
+                output.mkdir()
+                return output
+            except FileExistsError:
+                output = photo_dir / f"{stem}_{index}"
+                index += 1
 
-    def cancel(self, message: str = "Калибровка остановлена") -> None:
+    def cancel(self, message: str | None = None) -> None:
+        # The STOP button releases the scan before sending its own priority STOP.
         if self._active:
-            self._finish(message, level="INFO")
+            self._finish(message or f"{self.mode_label}: остановлено")
 
     def abort(self, message: str, *, stop_board: bool = False) -> None:
         if self._active:
             self._finish(message, level="ERROR", stop_board=stop_board)
 
     def close(self) -> None:
-        self._frame_timer.stop()
-        self._active = False
-        self._stage = None
-        self._photo_dir = None
-        self._output_dir = None
-        self._frame = QImage()
+        self.cancel()
+        self._save_pool.shutdown(wait=False, cancel_futures=True)
 
-    def _send_step(self, stage: str, command: str, value: int | None = None) -> None:
+    def _send(self, stage: str, command: str, value: int | None = None) -> bool:
+        self._timer.stop()
         self._stage = stage
+        self._expected = command
         self.board_status_changed.emit(self.board_status)
-        if not self._board.send(command, value):
-            self._finish(f"Калибровка прервана: не удалось отправить {command}", level="ERROR")
+        if self._board.send(command, value):
+            return True
+        self._fail(f"плата не приняла команду {command}")
+        return False
 
     def _on_connection_changed(self, connection: str) -> None:
         if connection == "disconnected" and self._active:
-            self._finish("Калибровка прервана: плата отключена", level="ERROR")
+            self._fail("плата отключена", stop_board=False)
 
     def _on_activity_changed(self, activity: str) -> None:
         if not self._active or activity != "idle":
             return
-        if self._stage == "homing_verify":
-            self._frame = QImage()
-            self._send_step("preposition_ms", "MS", CALIBRATION_PREPOSITION_MS)
-        elif self._stage == "wait_preposition_idle":
-            self._send_step("ms", "MS", CALIBRATION_MS)
-        elif self._stage == "wait_run_off":
-            self._send_step("run_off", "RUN", 0)
+        if self._stage == "verify_stop":
+            self._send("home", "HOME")
+        elif self._stage == "verify_home":
+            if self._board.run == 1:
+                self._send("coarse", "MS", 0)
+            else:
+                self._send("run_on", "RUN", 1)
+
+    def _wait_for_idle(self, stage: str) -> None:
+        self._stage = stage
+        self.board_status_changed.emit(self.board_status)
+        self._timer.start(VERIFY_TIMEOUT_MS)
+        if self._board.activity == "idle":
+            self._on_activity_changed("idle")
 
     def _on_command_completed(self, command: str, ok: bool, message: str) -> None:
-        if not self._active:
+        if not self._active or command != self._expected:
             return
+        self._expected = ""
         if not ok:
-            self._finish(
-                f"Калибровка прервана ({command}): {message}",
-                level="ERROR",
-                stop_board=(self._stage in {"prepositioning", "moving"}),
-            )
+            self._fail(message, stop_board=self._stage != "prepare")
             return
 
-        if self._stage == "homing" and command == "HOME":
-            if self._board.activity == "idle":
-                self._frame = QImage()
-                self._send_step("preposition_ms", "MS", CALIBRATION_PREPOSITION_MS)
-            else:
-                self._stage = "homing_verify"
-                self.board_status_changed.emit(self.board_status)
-        elif self._stage == "preposition_ms" and command == "MS":
-            self._send_step("speed", "SPEEDP", CALIBRATION_SPEED)
-        elif self._stage == "speed" and command == "SPEEDP":
-            self._send_step("accel", "ACCELP", CALIBRATION_ACCEL)
-        elif self._stage == "accel" and command == "ACCELP":
-            if self._board.run != 1:
-                self._send_step("run_on", "RUN", 1)
-            else:
-                self._send_step("prepositioning", "SETP", CALIBRATION_START_POS)
-        elif self._stage == "run_on" and command == "RUN":
-            self._send_step("prepositioning", "SETP", CALIBRATION_START_POS)
-        elif self._stage == "ms" and command == "MS":
-            self._enter_wait_start_frame()
-        elif self._stage == "run_off" and command == "RUN":
-            folder = f"{self._photo_dir.name}/{self._output_dir.name}"
+        if self._stage == "prepare":
+            self._wait_for_idle("verify_stop")
+        elif self._stage == "home":
+            self._wait_for_idle("verify_home")
+        elif self._stage == "run_on":
+            self._send("coarse", "MS", 0)
+        elif self._stage == "coarse":
+            self._next_position()
+        elif self._stage == "move_ack":
+            self._stage = "moving"
+            self._timer.start(POSITION_TIMEOUT_MS)
+        elif self._stage == "read_position":
+            self._start_frames()
+        elif self._stage == "run_off":
             self._finish(
-                f"Калибровка завершена: сохранено {self._saved_count} фото в {folder}",
-                level="INFO",
+                f"{self.mode_label}: сохранено {len(self._records)} фото в "
+                f"{self._output_dir.parent.name}/{self._output_dir.name}"
             )
 
-    def _enter_wait_start_frame(self) -> None:
-        self._stage = "wait_start_frame"
-        if not self._frame.isNull():
-            self._capture_start_and_begin_move()
+    def _next_position(self) -> None:
+        if len(self._records) == len(self._positions):
+            self._send("run_off", "RUN", 0)
         else:
-            self.board_status_changed.emit(self.board_status)
-            self._frame_timer.start()
-
-    def _capture_start_and_begin_move(self) -> None:
-        start_pos = self._board.position.encoder if self._board.position is not None else 0
-        if not self._save_frame(start_pos):
-            return
-        self._next_pos = ((start_pos // CALIBRATION_POS_STEP) + 1) * CALIBRATION_POS_STEP
-        self._send_step("moving", "MOVP", CALIBRATION_TARGET)
-
-    def _on_video_frame(self, image: QImage) -> None:
-        if not self._active:
-            return
-        self._frame = image
-        if self._stage == "wait_start_frame":
-            self._frame_timer.stop()
-            self._capture_start_and_begin_move()
-
-    def _on_position_changed(self, position) -> None:
-        if not self._active or self._stage != "moving" or position is None:
-            return
-        pos = position.encoder
-        if pos >= self._next_pos:
-            milestone = (pos // CALIBRATION_POS_STEP) * CALIBRATION_POS_STEP
-            if self._save_frame(pos):
-                self._next_pos = milestone + CALIBRATION_POS_STEP
+            self._send("move_ack", "SETPE", self._positions[len(self._records)])
 
     def _on_target_reached(self) -> None:
-        if not self._active:
+        if self._active and self._stage == "moving":
+            self._stage = "settling"
+            self._timer.start(SETTLE_MS)
+
+    def _start_frames(self) -> None:
+        position = self._board.position
+        target = self._positions[len(self._records)]
+        if position is None:
+            self._fail("плата не сообщила позицию перед съёмкой")
             return
-        if self._stage == "prepositioning":
-            self._frame = QImage()
-            if self._board.activity == "idle":
-                self._send_step("ms", "MS", CALIBRATION_MS)
-            else:
-                self._stage = "wait_preposition_idle"
-                self.board_status_changed.emit(self.board_status)
-        elif self._stage == "moving":
-            if self._board.activity == "idle":
-                self._send_step("run_off", "RUN", 0)
-            else:
-                self._stage = "wait_run_off"
-                self.board_status_changed.emit(self.board_status)
+        actual = position.encoder
+        start, end = sorted((self._positions[0], self._positions[-1]))
+        if not start <= actual <= end or abs(actual - target) > POSITION_TOLERANCE:
+            self._fail(f"заданная позиция {target}, фактическая {actual} тиков")
+            return
+        self._actual_position = actual
+        self._stage = "frames"
+        self._frame_count = 0
+        self._accumulator = None
+        self._discard_frame = True
+        self._timer.start(FRAME_TIMEOUT_MS)
+
+    def _on_video_frame(self, image: QImage) -> None:
+        if not self._active or self._stage != "frames" or image.isNull():
+            return
+        self._timer.start(FRAME_TIMEOUT_MS)
+        if self._discard_frame:
+            self._discard_frame = False
+            return
+        self._frame_count += 1
+        count = self._frames_per_position
+        if self._measurement:
+            try:
+                pixels = _rgb16(image)
+                if self._accumulator is None:
+                    self._accumulator = pixels
+                elif self._accumulator.shape != pixels.shape:
+                    raise ValueError("камера изменила размер кадра во время серии")
+                else:
+                    self._accumulator += pixels
+            except (ValueError, MemoryError) as error:
+                self._fail(str(error))
+                return
+            if self._frame_count < count:
+                self.camera_status_changed.emit(f"{self.mode_label}: кадр {self._frame_count}/{count}")
+                return
+        self._save(self._accumulator if self._measurement else image)
+
+    def _save(self, image: QImage | np.ndarray) -> None:
+        index = len(self._records) + 1
+        actual = self._actual_position
+        name = f"{index}.png" if self._measurement else f"{actual}.png"
+        if not self._measurement and (self._output_dir / name).exists():
+            name = f"{actual}_{index}.png"
+        record = {
+            "index": index,
+            "file": name,
+            "target_encoder_ticks": self._positions[index - 1],
+            "actual_encoder_ticks": actual,
+        }
+        manifest = {
+            "format_version": 1,
+            "mode": "spectrum" if self._measurement else "calibration",
+            "image_format": "mean_rgb_uint16" if self._measurement else "camera_png",
+            "frames_per_position": self._frames_per_position,
+            "positions": [*self._records, record],
+        }
+        self._stage = "writing"
+        self._current_record = record
+        self._accumulator = None
+        self._write_task = self._save_pool.submit(
+            _save_position, self._output_dir / name, image, self._frames_per_position, manifest
+        )
+        self._timer.start(40)
+
+    def _poll_write(self) -> None:
+        if not self._write_task.done():
+            self._timer.start(40)
+            return
+        try:
+            self._write_task.result()
+        except (OSError, ValueError, MemoryError) as error:
+            self._fail(str(error))
+            return
+        self._write_task = None
+        self._records.append(self._current_record)
+        self.camera_status_changed.emit(
+            f"{self.mode_label}: {self._output_dir.name}/{self._current_record['file']}"
+        )
+        self._current_record = None
+        self._next_position()
 
     def _on_limit_event(self, message: str) -> None:
-        if self._active and self._stage not in {"homing", "homing_verify"}:
-            self._finish(f"Калибровка прервана: {message}", level="ERROR")
+        if self._active and self._stage not in {"prepare", "verify_stop", "home", "verify_home"}:
+            self._fail(message)
 
-    def _on_frame_timeout(self) -> None:
-        if self._active and self._stage == "wait_start_frame":
-            self._finish("Калибровка прервана: камера не передала кадр", level="ERROR", stop_board=True)
+    def _on_timer(self) -> None:
+        if not self._active:
+            return
+        if self._stage == "settling":
+            self._send("read_position", "POS?")
+        elif self._stage == "writing":
+            self._poll_write()
+        else:
+            failure = {
+                "moving": "призма не подтвердила достижение позиции",
+                "frames": "камера не передала свежий кадр",
+            }.get(self._stage, "плата не подтвердила состояние")
+            self._fail(failure)
 
-    def _save_frame(self, pos: int) -> bool:
-        if self._output_dir is None or self._frame.isNull():
-            self._finish("Калибровка прервана: нет кадра с камеры", level="ERROR", stop_board=True)
-            return False
-        path = self._output_dir / f"{pos}.png"
-        if not self._frame.save(str(path)):
-            self._finish(f"Калибровка прервана: не удалось сохранить {path.name}", level="ERROR", stop_board=True)
-            return False
-        self._saved_count += 1
-        self.camera_status_changed.emit(f"Калибровка: {self._output_dir.name}/{path.name}")
-        self.board_status_changed.emit(self.board_status)
-        return True
+    def _fail(self, reason: str, *, stop_board: bool = True) -> None:
+        if self._active:
+            self._finish(f"{self.mode_label}: прервано. {reason}", level="ERROR", stop_board=stop_board)
 
-    def _finish(self, status_message: str, *, level: str = "INFO", stop_board: bool = False) -> None:
-        self._frame_timer.stop()
+    def _finish(self, message: str, *, level: str = "INFO", stop_board: bool = False) -> None:
+        self._timer.stop()
         self._active = False
-        self._stage = None
-        self._photo_dir = None
-        self._output_dir = None
-        self._frame = QImage()
-        self.camera_status_changed.emit(status_message)
-        self.log_message.emit(level, status_message)
+        self._stage = self._expected = ""
+        self._accumulator = None
+        self._current_record = None
+        if self._write_task is not None:
+            self._write_task.cancel()
+            self._write_task = None
         if stop_board and self._board.connection == "connected":
             self._board.send("STOP")
+        self.camera_status_changed.emit(message)
+        self.log_message.emit(level, message)
         self.active_changed.emit(False)

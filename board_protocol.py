@@ -53,7 +53,7 @@ class BoardState:
 class Message:
     kind: str
     text: str
-    value: int | Position | BoardState | None = None
+    value: int | Position | BoardState | tuple[int, int] | None = None
 
 
 def encode_command(command: str, value: int | None = None) -> bytes:
@@ -77,6 +77,7 @@ _INTEGER = r"-?[0-9]{1,10}"
 _SPEED = r"[0-9]{1,12}\.[0-9]"
 _POSITION = re.compile(rf"PRISM ENC: ({_INTEGER}), STEP: ({_INTEGER}), TARGET: ({_INTEGER})")
 _TARGET_REACHED = re.compile(rf"Prism reached target: STEP=({_INTEGER}), ENC=({_INTEGER})")
+_MATRIX_TARGET = re.compile(rf"Matrix\(X\+Y\) reached target: X=({_INTEGER}), Y=({_INTEGER})")
 _STATE = re.compile(
     rf"P=({_INTEGER}) \(ENC=({_INTEGER}), spd=({_SPEED})\), "
     rf"X=({_INTEGER}) \(spd=({_SPEED})\), Y=({_INTEGER}) \(spd=({_SPEED})\), "
@@ -110,6 +111,7 @@ _EXACT_LINES = {
     "ERROR: Matrix homing timeout.": "home_error",
     "Prism reached target": "target_reached",
     "Prism reached target.": "target_reached",
+    "ERROR: Prism encoder move timeout!": "motion_error",
     "Limit switch MIN triggered! Backing off...": "limit_start",
     "Limit switch MAX triggered! Backing off...": "limit_start",
     "Limit switch MIN triggered!": "limit_notice",
@@ -141,6 +143,8 @@ def parse_line(line: str) -> Message:
     if match := _TARGET_REACHED.fullmatch(text):
         step, enc = (int(value) for value in match.groups())
         return Message("target_reached", text, Position(encoder=enc, step=step, target=step))
+    if match := _MATRIX_TARGET.fullmatch(text):
+        return Message("matrix_target_reached", text, (int(match[1]), int(match[2])))
 
     if text.startswith("Prism reached target"):
         return Message("target_reached", text)

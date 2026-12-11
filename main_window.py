@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -6,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QLocale, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QImage, QImageWriter, QIntValidator, QPainter
+from PySide6.QtGui import QColor, QDoubleValidator, QImage, QImageWriter, QIntValidator, QPainter
 from PySide6.QtSerialPort import QSerialPortInfo
 from PySide6.QtWidgets import (
     QComboBox,
@@ -21,13 +22,15 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+from autofocus import AutofocusController, FOCUS_DEFAULT_STEP, MATRIX_MAX, MATRIX_MIN
 from board_protocol import LONG_MAX, MAX_MOVE_DELTA
 from board_serial import BoardSerial
-from calibration import CalibrationController
+from calibration import CalibrationController, MAX_FRAMES_PER_POSITION
 from camera import CameraController
 
 # --- Настройки ---
@@ -86,21 +89,40 @@ class WavelengthCalibration:
             self.wavelength_nm(encoder, self.x_max),
         )
 
+    def encoder_for_center(self, wavelength: float) -> int:
+        if not math.isfinite(wavelength) or wavelength <= 0:
+            raise ValueError("Укажите положительную длину волны.")
+        q0 = self.x_max / (2 * self.pixels_per_tick)
+        difference = wavelength - self.wavelength_nm(0, self.x_max / 2)
+        slope = self.c1 + 2 * self.c2 * q0
+        discriminant = slope * slope + 4 * self.c2 * difference
+        if slope == 0 or discriminant <= 0:
+            raise ValueError("Для этой длины волны нет однозначной позиции по калибровке.")
+        # Select the monotonic branch containing the physical encoder zero.
+        ticks = 2 * difference / (slope + math.copysign(math.sqrt(discriminant), slope))
+        if not math.isfinite(ticks) or not -0.5 <= ticks <= MAX_MOVE_DELTA:
+            raise ValueError("Длина волны вне диапазона пересчёта от нуля призмы.")
+        return round(ticks)
+
 
 def _load_wavelength_calibration(path: Path = CALIBRATION_FILE) -> WavelengthCalibration | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         poly = data["wavelength_poly_nm"]
         pixels_per_tick = float(data["pixels_per_tick"])
-        if pixels_per_tick == 0.0:
-            return None
-        return WavelengthCalibration(
+        calibration = WavelengthCalibration(
             x_max=float(data["x_max"]),
             pixels_per_tick=pixels_per_tick,
             c0=float(poly["c0"]),
             c1=float(poly["c1"]),
             c2=float(poly["c2"]),
         )
+        if (
+            calibration.x_max <= 0 or calibration.pixels_per_tick <= 0
+            or not all(math.isfinite(value) for value in (calibration.x_max, pixels_per_tick, calibration.c0, calibration.c1, calibration.c2))
+        ):
+            return None
+        return calibration
     except (OSError, ValueError, TypeError, KeyError):
         return None
 
@@ -116,6 +138,14 @@ def _hbox(*items: QWidget | tuple[QWidget, int]) -> QHBoxLayout:
     return row
 
 
+def _scroll_panel(widget: QWidget) -> QScrollArea:
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+    scroll.setWidget(widget)
+    return scroll
+
+
 def _number_input(minimum: int, maximum: int, placeholder: str, accessible_name: str) -> QLineEdit:
     field = QLineEdit()
     validator = QIntValidator(minimum, maximum, field)
@@ -125,6 +155,18 @@ def _number_input(minimum: int, maximum: int, placeholder: str, accessible_name:
     field.setValidator(validator)
     field.setPlaceholderText(placeholder)
     field.setAccessibleName(accessible_name)
+    return field
+
+
+def _wavelength_input(label: str) -> QLineEdit:
+    field = QLineEdit()
+    validator = QDoubleValidator(0.001, 99999.0, 3, field)
+    validator.setNotation(QDoubleValidator.Notation.StandardNotation)
+    locale = QLocale.c()
+    locale.setNumberOptions(QLocale.NumberOption.RejectGroupSeparator)
+    validator.setLocale(locale)
+    field.setValidator(validator)
+    field.setAccessibleName(label)
     return field
 
 
@@ -186,6 +228,7 @@ class MainWindow(QMainWindow):
         self.board = BoardSerial(self)
         self.camera = CameraController(self)
         self.calibration = CalibrationController(self.board, self.camera, self)
+        self.focus = AutofocusController(self.board, self.camera, self)
 
         self._camera_ready = False
         self._capturing = False
@@ -193,8 +236,8 @@ class MainWindow(QMainWindow):
         self._video_active = False
         self._last_photo = QImage()
         self._photo_dir = PHOTO_DIR
-        self._stop_during_home = False
-        self._calibration_restore_video = False
+        self._operation_restore_video = False
+        self._close_after_stop = False
         self._series_dir: Path | None = None
         self._series_saved = 0
         self._series_restore_video = False
@@ -242,15 +285,25 @@ class MainWindow(QMainWindow):
         self.board_status.setWordWrap(True)
         layout.addWidget(self.board_status)
 
-        controls = QScrollArea()
-        controls.setWidgetResizable(True)
-        controls.setFrameShape(QScrollArea.Shape.NoFrame)
-        controls.setWidget(self._build_controls())
+        automation_controls = QWidget()
+        automation_layout = QVBoxLayout(automation_controls)
+        for panel in self._build_automation_controls():
+            automation_layout.addWidget(panel)
+        automation_layout.addStretch()
+        automation_page = QWidget()
+        page_layout = QVBoxLayout(automation_page)
+        page_layout.addWidget(_scroll_panel(automation_controls), 1)
+        self.automation_stop = QPushButton("STOP")
+        self.automation_stop.setStyleSheet(_STOP_STYLE)
+        page_layout.addWidget(self.automation_stop)
+        self.control_tabs = QTabWidget()
+        self.control_tabs.addTab(_scroll_panel(self._build_controls()), "Ручное управление")
+        self.control_tabs.addTab(automation_page, "Автоматика")
 
         panels = QSplitter(Qt.Orientation.Horizontal)
         panels.setChildrenCollapsible(False)
         panels.addWidget(self._build_camera_panel())
-        panels.addWidget(controls)
+        panels.addWidget(self.control_tabs)
         panels.setSizes([460, 520])
         panels.setStretchFactor(0, 1)
 
@@ -308,11 +361,9 @@ class MainWindow(QMainWindow):
         self.stop.setMinimumHeight(30)
         prism_layout.addLayout(_hbox(self.home, self.home_matrix, self.stop))
 
-        self.calibrate = QPushButton("Калибровка")
-        self.calibrate.setToolTip("Требуется подключённая плата и выбранная камера")
         self.init_board = QPushButton("INIT")
         self.init_board.setToolTip("Сброс настроек платы (INIT)")
-        prism_layout.addLayout(_hbox(self.calibrate, self.init_board))
+        prism_layout.addWidget(self.init_board)
 
         self.drivers = QLabel("Драйверы: —")
         self.enable_drivers = QPushButton("Включить (RUN 1)")
@@ -366,9 +417,50 @@ class MainWindow(QMainWindow):
         matrix_layout.addLayout(matrix_form)
         matrix_layout.addWidget(self.matrix_settings)
         layout.addWidget(matrix_box)
-
         layout.addStretch()
         return controls
+
+    def _build_automation_controls(self):
+        focus_box = QGroupBox("Автофокус матрицы")
+        focus_form = QFormLayout(focus_box)
+        self.focus_from = _number_input(MATRIX_MIN, MATRIX_MAX, "", "Начало поиска фокуса")
+        self.focus_to = _number_input(MATRIX_MIN, MATRIX_MAX, "", "Конец поиска фокуса")
+        self.focus_step = _number_input(1, MATRIX_MAX, "", "Шаг матрицы для поиска фокуса")
+        self.focus_from.setText(str(MATRIX_MIN))
+        self.focus_to.setText(str(MATRIX_MAX))
+        self.focus_step.setText(str(FOCUS_DEFAULT_STEP))
+        focus_form.addRow("От / до, шаги", _hbox((self.focus_from, 1), (self.focus_to, 1)))
+        focus_form.addRow("Шаг, шаги матрицы", self.focus_step)
+        self.autofocus = QPushButton("Автофокус")
+        focus_form.addRow(self.autofocus)
+
+        calibration_box = QGroupBox("Калибровочная съёмка")
+        calibration_form = QFormLayout(calibration_box)
+        self.calibration_from = _number_input(-MAX_MOVE_DELTA, MAX_MOVE_DELTA, "Начало", "Начальная позиция калибровки")
+        self.calibration_to = _number_input(-MAX_MOVE_DELTA, MAX_MOVE_DELTA, "Конец", "Конечная позиция калибровки")
+        self.calibration_step = _number_input(1, MAX_MOVE_DELTA, "", "Шаг калибровки по энкодеру")
+        self.calibration_step.setText("7")
+        calibration_form.addRow("От / до, тики", _hbox((self.calibration_from, 1), (self.calibration_to, 1)))
+        calibration_form.addRow("Шаг, тики", self.calibration_step)
+        self.calibrate = QPushButton("Калибровка")
+        calibration_form.addRow(self.calibrate)
+
+        spectrum_box = QGroupBox("Измерение спектра")
+        spectrum_form = QFormLayout(spectrum_box)
+        self.spectrum_from = _wavelength_input("Начальная длина волны в нанометрах")
+        self.spectrum_to = _wavelength_input("Конечная длина волны в нанометрах")
+        self.spectrum_from.setPlaceholderText("Начало")
+        self.spectrum_to.setPlaceholderText("Конец")
+        spectrum_form.addRow("От / до, нм в центре кадра", _hbox((self.spectrum_from, 1), (self.spectrum_to, 1)))
+        self.spectrum_step = _number_input(1, MAX_MOVE_DELTA, "", "Шаг призмы по энкодеру")
+        self.spectrum_step.setText("7")
+        self.spectrum_frames = _number_input(1, MAX_FRAMES_PER_POSITION, "", "Число кадров на одной остановке")
+        self.spectrum_frames.setText(str(SERIES_PHOTO_COUNT))
+        spectrum_form.addRow("Шаг, тики", self.spectrum_step)
+        spectrum_form.addRow("Кадров на позицию", self.spectrum_frames)
+        self.measure_spectrum = QPushButton("Измерить спектр")
+        spectrum_form.addRow(self.measure_spectrum)
+        return focus_box, calibration_box, spectrum_box
 
     def _build_camera_panel(self) -> QGroupBox:
         group = QGroupBox("Камера")
@@ -422,15 +514,19 @@ class MainWindow(QMainWindow):
         self.board.log_line.connect(self._append_board_log)
         self.board.command_completed.connect(self._board_command_completed)
 
-        self.calibration.active_changed.connect(self._on_calibration_active_changed)
-        self.calibration.board_status_changed.connect(self._update_board_controls)
-        self.calibration.camera_status_changed.connect(self.camera_status.setText)
-        self.calibration.log_message.connect(self._append_board_log)
+        for operation in (self.calibration, self.focus):
+            operation.active_changed.connect(self._on_operation_active_changed)
+            operation.board_status_changed.connect(self._update_board_controls)
+            operation.camera_status_changed.connect(self.camera_status.setText)
+            operation.log_message.connect(self._append_board_log)
 
         self.home.clicked.connect(lambda: self.board.send("HOME"))
         self.home_matrix.clicked.connect(lambda: self.board.send("HOMEM"))
         self.stop.clicked.connect(self._stop_board)
+        self.automation_stop.clicked.connect(self._stop_board)
         self.calibrate.clicked.connect(self._start_calibration)
+        self.measure_spectrum.clicked.connect(self._start_measurement)
+        self.autofocus.clicked.connect(self._start_autofocus)
         self.init_board.clicked.connect(lambda: self.board.send("INIT"))
         self.enable_drivers.clicked.connect(lambda: self.board.send("RUN", 1))
         self.disable_drivers.clicked.connect(lambda: self.board.send("RUN", 0))
@@ -444,6 +540,12 @@ class MainWindow(QMainWindow):
         self.set_matrix_speed.clicked.connect(lambda: self._send_number("SPEEDM", self.matrix_speed))
         for field in (self.delta, self.encoder_delta, self.speed, self.matrix_delta, self.matrix_speed):
             field.textChanged.connect(self._update_board_controls)
+        for field in (
+            self.focus_from, self.focus_to, self.focus_step,
+            self.calibration_from, self.calibration_to, self.calibration_step,
+            self.spectrum_from, self.spectrum_to, self.spectrum_step, self.spectrum_frames,
+        ):
+            field.textChanged.connect(self._update_automation_buttons)
 
         self.cameras.currentIndexChanged.connect(self._select_camera)
         self.take_photo.clicked.connect(self._capture_photo)
@@ -483,9 +585,10 @@ class MainWindow(QMainWindow):
 
     def _board_connection_changed(self, connection: str):
         if connection == "disconnected":
-            self._stop_during_home = False
             self._position_timer.stop()
             self._display_position()
+            if self._close_after_stop:
+                QTimer.singleShot(0, self.close)
         self._update_board_controls()
 
     def _send_number(self, command: str, field: QLineEdit):
@@ -493,25 +596,35 @@ class MainWindow(QMainWindow):
             self.board.send(command, int(field.text()))
 
     def _stop_board(self):
-        if self.board.activity == "homing":
-            self._stop_during_home = True
-        if self.calibration.active:
-            self.calibration.cancel("Калибровка остановлена")
-        if not self.board.send("STOP"):
-            self._stop_during_home = False
+        self._cancel_operation()
+        if self.board.activity != "stopping" and not self.board.send("STOP") and self._close_after_stop:
+            QTimer.singleShot(0, self.close)
         self._update_board_controls()
 
+    def _cancel_operation(self):
+        if self.focus.active:
+            self.focus.cancel(stop_board=False)
+        elif self.calibration.active:
+            self.calibration.cancel()
+
     def _board_command_completed(self, command: str, _ok: bool, _message: str):
-        if command == "STOP":
-            self._stop_during_home = False
+        if command == "STOP" and self._close_after_stop:
+            QTimer.singleShot(0, self.close)
         self._update_board_controls()
+
+    def _active_operation(self):
+        if self.focus.active:
+            return self.focus
+        if self.calibration.active:
+            return self.calibration
+        return None
 
     def _update_board_controls(self, *_):
         connection, activity = self.board.connection, self.board.activity
         connected = connection == "connected"
         disconnected = connection == "disconnected"
-        calibrating = self.calibration.active
-        manual_idle = connected and activity == "idle" and not calibrating
+        operation = self._active_operation()
+        manual_idle = connected and activity == "idle" and operation is None
 
         self.connection_status.setText({
             "disconnected": "Плата отключена",
@@ -521,23 +634,23 @@ class MainWindow(QMainWindow):
         self.ports.setEnabled(disconnected)
         self.refresh_ports.setEnabled(disconnected)
         self.connect_board.setText("Подключить" if disconnected else "Отключить")
-        self.connect_board.setEnabled(not disconnected or self.ports.currentData() is not None)
+        self.connect_board.setEnabled(operation is None and (not disconnected or self.ports.currentData() is not None))
 
-        if connected and calibrating:
-            status = self.calibration.board_status
+        if connected and operation is not None:
+            status = operation.board_status
         else:
             status = BOARD_ACTIVITY.get(activity, "Плата готова") if connected else ""
-        if connected and self._stop_during_home and activity == "stopping":
-            status += ". При HOME плата обработает команду после поиска нуля"
         self.board_status.setText(status)
         self.board_status.setVisible(bool(status))
 
         for btn in (self.home, self.home_matrix, self.init_board, self.enable_drivers, self.disable_drivers, self.set_microstep):
             btn.setEnabled(manual_idle)
-        can_read = connected and activity in {"idle", "uncertain"} and not calibrating
+        can_read = connected and activity in {"idle", "uncertain"} and operation is None
         self.read_state.setEnabled(can_read)
         self.read_position.setEnabled(can_read)
-        self.stop.setEnabled(connected and activity != "stopping")
+        can_stop = connected and (activity != "stopping" or operation is not None)
+        self.stop.setEnabled(can_stop)
+        self.automation_stop.setEnabled(can_stop)
 
         run_on = manual_idle and self.board.run == 1
         self.move.setEnabled(run_on and self.delta.hasAcceptableInput())
@@ -560,14 +673,30 @@ class MainWindow(QMainWindow):
         speed = self._number_text(self.board.speed)
         self.settings.setText(f"На плате: MS {ms} · {speed} шаг/с")
         self.matrix_settings.setText(f"На плате: {self._number_text(self.board.matrix_speed)} шаг/с")
-        self._update_calibration_button()
+        self._update_automation_buttons()
 
-    def _update_calibration_button(self):
-        self.calibrate.setEnabled(
-            self.calibration.can_start(
-                camera_ready=self._camera_ready,
-                capturing=self._capturing or self._series_dir is not None,
-            )
+    def _automation_available(self, operation):
+        return self._active_operation() is None and operation.can_start(
+            camera_ready=self._camera_ready,
+            capturing=self._capturing or self._series_dir is not None,
+        )
+
+    def _update_automation_buttons(self, *_):
+        scan_ready = self._automation_available(self.calibration)
+        self.calibrate.setEnabled(scan_ready and all(field.hasAcceptableInput() for field in (
+            self.calibration_from, self.calibration_to, self.calibration_step,
+        )))
+        self.measure_spectrum.setEnabled(
+            scan_ready and self._wavelength_calibration is not None and all(field.hasAcceptableInput() for field in (
+                self.spectrum_from, self.spectrum_to, self.spectrum_step, self.spectrum_frames,
+            ))
+        )
+        self.autofocus.setEnabled(self._automation_available(self.focus) and all(field.hasAcceptableInput() for field in (
+            self.focus_from, self.focus_to, self.focus_step,
+        )))
+        self.measure_spectrum.setToolTip(
+            "Диапазон по длинам волн в центре кадра" if self._wavelength_calibration is not None
+            else "Требуется действительный файл calibration.json"
         )
 
     @staticmethod
@@ -622,12 +751,14 @@ class MainWindow(QMainWindow):
             self.cameras.blockSignals(False)
 
         self._has_cameras = bool(devices)
-        self.cameras.setEnabled(self._has_cameras and not self.calibration.active)
+        self.cameras.setEnabled(self._has_cameras and self._active_operation() is None)
         if previous is not None and previous_index < 0:
             self._camera_ready = False
             self._capturing = False
-            if self.calibration.active:
-                self.calibration.abort("Калибровка прервана: камера отключена", stop_board=True)
+            operation = self._active_operation()
+            if operation is not None:
+                self._operation_restore_video = False
+                operation.abort("Камера отключена", stop_board=True)
                 return
             if self._series_dir is not None:
                 self._finish_photo_series("Серия прервана: камера отключена")
@@ -656,13 +787,17 @@ class MainWindow(QMainWindow):
     def _camera_ready_changed(self, ready: bool):
         self._camera_ready = ready
         if not ready and not self._capturing:
+            operation = self._active_operation()
+            if operation is not None:
+                self._operation_restore_video = False
+                operation.abort("Камера перестала передавать кадры", stop_board=True)
             self._stop_video(restore_photo=True)
         if ready and not self._capturing and not self._video_active and self.camera_status.text() == "Запуск камеры…":
             self.camera_status.setText("Камера готова")
         self._update_camera_controls()
 
     def _update_camera_controls(self):
-        busy = self.calibration.active or self._series_dir is not None
+        busy = self._active_operation() is not None or self._series_dir is not None
         self.cameras.setEnabled(self._has_cameras and not busy)
         can_use = self._camera_ready and not self._capturing and not busy
         self.take_photo.setEnabled(can_use)
@@ -670,7 +805,7 @@ class MainWindow(QMainWindow):
         self.toggle_video.setText("Выключить видео" if self._video_active else "Включить видео")
         self.save_photo.setEnabled(not busy and not self.photo.image().isNull())
         self.save_series.setEnabled(can_use)
-        self._update_calibration_button()
+        self._update_automation_buttons()
 
     def _stop_video(self, *, restore_photo: bool = False):
         if not self._video_active:
@@ -695,7 +830,7 @@ class MainWindow(QMainWindow):
         self.photo.set_image(image)
         if self._series_dir is not None:
             self._handle_series_frame(image)
-        elif not self.calibration.active and not self.save_photo.isEnabled():
+        elif self._active_operation() is None and not self.save_photo.isEnabled():
             self._update_camera_controls()
 
     def _capture_photo(self):
@@ -728,7 +863,7 @@ class MainWindow(QMainWindow):
             self.camera_status.setText("Не удалось сохранить фото")
 
     def _start_photo_series(self):
-        if self._series_dir is not None or self.calibration.active or not self._camera_ready or self._capturing:
+        if self._series_dir is not None or self._active_operation() is not None or not self._camera_ready or self._capturing:
             return
         restore_video = self._video_active
         if not self._video_active:
@@ -791,8 +926,10 @@ class MainWindow(QMainWindow):
 
     def _camera_error(self, message: str):
         self._capturing = False
-        if self.calibration.active:
-            self.calibration.abort(f"Калибровка прервана: {message}", stop_board=True)
+        operation = self._active_operation()
+        if operation is not None:
+            self._operation_restore_video = False
+            operation.abort(message, stop_board=True)
             return
         if self._series_dir is not None:
             self._finish_photo_series(f"Серия прервана: {message}")
@@ -801,42 +938,76 @@ class MainWindow(QMainWindow):
         self.camera_status.setText(message)
         self._update_camera_controls()
 
-    # --- Калибровка ---
-
     def _start_calibration(self):
-        if self._series_dir is not None or not self.calibration.can_start(
-            camera_ready=self._camera_ready,
-            capturing=self._capturing,
-        ):
+        self._start_operation(
+            self.calibration, self._photo_dir, int(self.calibration_from.text()),
+            int(self.calibration_to.text()), int(self.calibration_step.text()),
+        )
+
+    def _start_measurement(self):
+        if self._wavelength_calibration is None:
             return
-        restore_video = self._video_active
+        try:
+            start = self._wavelength_calibration.encoder_for_center(float(self.spectrum_from.text()))
+            end = self._wavelength_calibration.encoder_for_center(float(self.spectrum_to.text()))
+            if start == end:
+                raise ValueError("Границы диапазона дают одну позицию. Увеличьте диапазон длин волн.")
+        except ValueError as error:
+            self.camera_status.setText(str(error))
+            return
+        self._start_operation(
+            self.calibration, self._photo_dir, start, end, int(self.spectrum_step.text()),
+            frames_per_position=int(self.spectrum_frames.text()), measurement=True,
+        )
+
+    def _start_autofocus(self):
+        start, end, step = (int(field.text()) for field in (self.focus_from, self.focus_to, self.focus_step))
+        if start >= end:
+            self.camera_status.setText("Начало поиска фокуса должно быть меньше конца.")
+            return
+        self._start_operation(self.focus, start, end, step)
+
+    def _start_operation(self, operation, *args, **kwargs):
+        if not self._automation_available(operation):
+            return
+        self._operation_restore_video = self._video_active
         if not self._video_active:
             if not self.camera.set_video_enabled(True):
                 return
             self._video_active = True
-        self._calibration_restore_video = restore_video
-        if not self.calibration.start(self._photo_dir):
-            if not restore_video:
+        if not operation.start(*args, **kwargs):
+            if not self._operation_restore_video:
                 self._stop_video(restore_photo=True)
-            self._calibration_restore_video = False
+            self._operation_restore_video = False
             self._update_camera_controls()
             self._update_board_controls()
 
-    def _on_calibration_active_changed(self, active: bool):
+    def _on_operation_active_changed(self, active: bool):
         if not active:
-            if not self._calibration_restore_video:
+            if not self._operation_restore_video:
                 self._stop_video(restore_photo=True)
-            self._calibration_restore_video = False
+            self._operation_restore_video = False
         self._update_board_controls()
         self._update_camera_controls()
 
     def closeEvent(self, event):
+        if self.board.connection == "connected" and (
+            self._active_operation() is not None or self.board.activity == "stopping"
+        ):
+            event.ignore()
+            self._close_after_stop = True
+            if self.board.activity == "stopping":
+                self._cancel_operation()
+            else:
+                self._stop_board()
+            return
         self._series_timer.stop()
         for _, fut in self._series_futures:
             fut.cancel()
         self._series_futures.clear()
         self._series_dir = None
         self.calibration.close()
+        self.focus.close()
         self.camera.close()
         self.board.disconnect_port()
         self._save_pool.shutdown(wait=True)

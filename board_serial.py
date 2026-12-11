@@ -11,7 +11,7 @@ from board_protocol import BAUD_RATE, BoardState, LineFramer, Message, Position,
 
 IDENTITY_TIMEOUT_MS = 3000
 REPLY_TIMEOUT_MS = 2000
-HOME_TIMEOUT_MS = 26000
+HOME_TIMEOUT_MS = 32000
 
 _SNAPSHOT = ("POS?", "READ?")
 _REPLIES = {
@@ -60,6 +60,7 @@ class BoardSerial(QObject):
     log_line = Signal(str, str)
     command_completed = Signal(str, bool, str)
     target_reached = Signal()
+    matrix_target_reached = Signal(int, int)
     limit_event = Signal(str)
 
     def __init__(self, parent=None, *, serial_port=None):
@@ -296,6 +297,10 @@ class BoardSerial(QObject):
             if isinstance(value, Position):
                 self._set_position(value)
             self.target_reached.emit()
+        elif kind == "matrix_target_reached":
+            self.matrix_target_reached.emit(*value)
+        elif kind == "motion_error":
+            self.limit_event.emit(message.text)
         elif kind == "init":
             self._homing = False
             self._backoff = False
