@@ -4,16 +4,22 @@ import math
 
 
 FINE_STEP = 50
+COARSE_DROP_FRACTION = 0.5
+COARSE_MISSES_LIMIT = 3
 
 
 class FocusSearch:
-    def __init__(self, minimum: int, maximum: int, coarse_step: int, *, refinements=(FINE_STEP,), descending=False):
+    def __init__(
+        self, minimum: int, maximum: int, coarse_step: int, *,
+        refinements=(FINE_STEP,), descending=False, stop_coarse_early=False,
+    ):
         if minimum > maximum or coarse_step < 1:
             raise ValueError("Invalid focus interval or step")
         self._minimum = minimum
         self._maximum = maximum
         self._step = coarse_step
         self._refinements = iter(refinements)
+        self._coarse_misses = 0 if stop_coarse_early else None
         if descending:
             self._positions = iter([*range(maximum, minimum, -coarse_step), minimum])
         else:
@@ -34,6 +40,7 @@ class FocusSearch:
                 self._pending = position
                 return position
 
+        self._coarse_misses = None
         best = self.best_position
         step = next(self._refinements, None)
         if step is None or best is None:
@@ -50,5 +57,13 @@ class FocusSearch:
             raise ValueError("Focus score does not match the requested position")
         if score is not None and (not math.isfinite(score) or score < 0):
             score = None
+        if self._coarse_misses is not None:
+            if score == 0:
+                score = None
+            self._coarse_misses = self._coarse_misses + 1 if score is None else 0
+            peak = max((value for value in self._scores.values() if value is not None), default=0.0)
+            dropped = peak > 0 and (score or 0.0) <= COARSE_DROP_FRACTION * peak
+            if dropped or self._coarse_misses >= COARSE_MISSES_LIMIT:
+                self._positions = iter(())
         self._scores[position] = score
         self._pending = None

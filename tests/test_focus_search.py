@@ -47,3 +47,23 @@ class FocusSearchTests(unittest.TestCase):
         self.assertEqual(samples[len(coarse):len(coarse) + len(medium)], medium)
         self.assertIn(6250, samples[len(coarse) + len(medium):])
         self.assertEqual(measured_best, 6250)
+
+    def test_early_drop_refines_peak_without_scanning_to_zero(self):
+        samples, measured_best = _run(
+            FocusSearch(0, 7400, 500, refinements=(100, 50), descending=True, stop_coarse_early=True),
+            lambda position: _peak(position, 6250),
+        )
+        self.assertEqual(samples[:4], [7400, 6900, 6400, 5900])
+        self.assertEqual(samples[4:12], [6000, 6100, 6200, 6300, 6500, 6600, 6700, 6800])
+        self.assertIn(6250, samples[12:])
+        self.assertEqual(min(samples), 5900)
+        self.assertEqual(measured_best, 6250)
+
+    def test_early_stop_treats_zero_and_missing_scores_as_no_signal(self):
+        scores = iter((0.0, None, 0.0))
+        samples, measured_best = _run(
+            FocusSearch(0, 7400, 500, refinements=(100, 50), descending=True, stop_coarse_early=True),
+            lambda _position: next(scores),
+        )
+        self.assertEqual(samples, [7400, 6900, 6400])
+        self.assertIsNone(measured_best)

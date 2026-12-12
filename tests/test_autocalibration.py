@@ -85,7 +85,7 @@ class AutoCalibrationTest(unittest.TestCase):
 
         def score(_image):
             sampled.append(self.scan._matrix_position)
-            return None if best is None else 5000 / (1 + (self.scan._matrix_position - best) ** 2)
+            return 0.0 if best is None else 5000 / (1 + (self.scan._matrix_position - best) ** 2)
 
         self.assertEqual(self.scan._matrix_position, start_focus)
         sent = len(self.port.sent)
@@ -107,8 +107,11 @@ class AutoCalibrationTest(unittest.TestCase):
                     self.assertEqual(self.scan._matrix_position, best if best is not None else start_focus)
                     moves = [int(cmd.split()[1]) for cmd in self.port.sent[sent:] if cmd.startswith("SETM ")]
                     self.assertTrue(all(target <= start_focus for target in moves))
+                    self.assertNotIn(0, moves)
                     if visible:
                         self.assertEqual(sampled[0], start_focus)
+                        if best is None:
+                            self.assertEqual(moves, [start_focus - 500, start_focus - 1000, start_focus])
                     else:
                         self.assertEqual(sampled, [])
                         self.assertEqual(moves, [])

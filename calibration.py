@@ -507,7 +507,7 @@ class CalibrationController(QObject):
                     return
                 self._focus_search = FocusSearch(
                     MATRIX_MIN, self._line_focus, AUTO_FOCUS_COARSE_STEP,
-                    refinements=AUTO_FOCUS_REFINEMENTS, descending=True,
+                    refinements=AUTO_FOCUS_REFINEMENTS, descending=True, stop_coarse_early=True,
                 )
                 self._save(self._reference_image)
                 self._reference_image = None
