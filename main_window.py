@@ -468,7 +468,7 @@ class MainWindow(QMainWindow):
         self.calibrate = QPushButton("Калибровка")
         self.calibrate.setToolTip("Снять опорные кадры с текущим фокусом")
         self.auto_calibrate = QPushButton("Автокалибровка")
-        self.auto_calibrate.setToolTip("На каждой позиции найти фокус и записать положение матрицы")
+        self.auto_calibrate.setToolTip("Первая линия — старт на 7400, дальше — с последнего фокуса. Шаги 500, 100 и 50")
         calibration_form.addRow(_hbox(self.calibrate, self.auto_calibrate))
 
         spectrum_box = QGroupBox("Измерение спектра")
@@ -723,7 +723,7 @@ class MainWindow(QMainWindow):
             self.focus_from, self.focus_to, self.focus_step,
         ))
         self.calibrate.setEnabled(calibration_ready)
-        self.auto_calibrate.setEnabled(calibration_ready and focus_fields_valid and not self.spectrum_view.busy)
+        self.auto_calibrate.setEnabled(calibration_ready and not self.spectrum_view.busy)
         self.measure_spectrum.setEnabled(
             scan_ready and not self.spectrum_view.busy and self._wavelength_calibration is not None and all(field.hasAcceptableInput() for field in (
                 self.spectrum_from, self.spectrum_to, self.spectrum_step, self.spectrum_frames,
@@ -985,8 +985,7 @@ class MainWindow(QMainWindow):
         )
 
     def _start_auto_calibration(self):
-        bounds = self._focus_bounds()
-        if bounds is None or self.spectrum_view.busy:
+        if self.spectrum_view.busy:
             return
         start = int(self.calibration_from.text())
         end = int(self.calibration_to.text())
@@ -994,7 +993,7 @@ class MainWindow(QMainWindow):
             self.camera_status.setText("Для модели фокуса нужны разные позиции призмы.")
             return
         self._start_operation(
-            self.calibration, self._photo_dir, start, end, int(self.calibration_step.text()), autofocus=bounds,
+            self.calibration, self._photo_dir, start, end, int(self.calibration_step.text()), autofocus=True,
         )
 
     def _start_measurement(self):

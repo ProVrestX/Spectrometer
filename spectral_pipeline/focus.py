@@ -1,22 +1,50 @@
 """Calibration of the focus motor against the scan motor."""
 
 import csv
+import json
 from pathlib import Path
 
 import numpy as np
 
 
-def fit_focus(samples_csv):
-    """Fit a continuous piecewise-linear curve to measured best-focus motor positions."""
-    with Path(samples_csv).open(encoding="utf-8-sig", newline="") as file:
+def _read_focus_csv(path):
+    with path.open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
         if not {"scan_position", "focus_position"}.issubset(reader.fieldnames or ()):
             raise ValueError("Focus CSV requires scan_position,focus_position")
         try:
-            samples = sorted((float(row["scan_position"]), float(row["focus_position"]))
-                             for row in reader)
+            return sorted((float(row["scan_position"]), float(row["focus_position"])) for row in reader)
         except (ValueError, TypeError) as error:
-            raise ValueError(f"{samples_csv}:{reader.line_num}: invalid focus sample") from error
+            raise ValueError(f"{path}:{reader.line_num}: invalid focus sample") from error
+
+
+def _read_focus_positions(path):
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    samples = {}
+    try:
+        if data["format_version"] != 1 or not isinstance(data["positions"], list):
+            raise ValueError(f"{path}: unsupported position manifest")
+        for row in data["positions"]:
+            value = row.get("matrix_steps")
+            if value is not None:
+                position, focus = float(row["actual_encoder_ticks"]), float(value)
+                if not np.isfinite(position) or not np.isfinite(focus):
+                    raise ValueError(f"{path}: focus samples must be finite")
+                samples[position] = focus
+    except (AttributeError, KeyError, TypeError, OverflowError) as error:
+        raise ValueError(f"{path}: invalid position manifest") from error
+    return sorted(samples.items())
+
+
+def fit_focus(samples_path):
+    """Fit a piecewise-linear curve from a scan manifest or a legacy focus table."""
+    path = Path(samples_path)
+    if path.suffix.lower() == ".json":
+        samples = _read_focus_positions(path)
+        if len(samples) < 2:
+            return None
+    else:
+        samples = _read_focus_csv(path)
     if len(samples) < 2:
         raise ValueError("At least two best-focus measurements are required")
     x, y = np.asarray(samples).T

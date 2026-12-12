@@ -35,3 +35,15 @@ class FocusSearchTests(unittest.TestCase):
         samples, measured_best = _run(FocusSearch(0, 500, 250), lambda _position: None)
         self.assertEqual(samples, [0, 250, 500])
         self.assertIsNone(measured_best)
+
+    def test_calibration_passes_start_at_last_focus_and_refine_twice(self):
+        samples, measured_best = _run(
+            FocusSearch(0, 7400, 500, refinements=(100, 50), descending=True),
+            lambda position: _peak(position, 6250),
+        )
+        coarse = list(range(7400, 0, -500)) + [0]
+        self.assertEqual(samples[:len(coarse)], coarse)
+        medium = [6000, 6100, 6200, 6300, 6500, 6600, 6700, 6800]
+        self.assertEqual(samples[len(coarse):len(coarse) + len(medium)], medium)
+        self.assertIn(6250, samples[len(coarse) + len(medium):])
+        self.assertEqual(measured_best, 6250)

@@ -83,19 +83,19 @@ class AutomationUITests(unittest.TestCase):
             window.autofocus.click()
             start.assert_called_once_with(1500, 3000, 125)
 
-    def test_auto_calibration_uses_prism_and_focus_ranges(self):
+    def test_auto_calibration_ignores_standalone_focus_fields(self):
         window = self.window
         window.calibration_from.setText("170")
         window.calibration_to.setText("370")
         window.calibration_step.setText("7")
-        window.focus_from.setText("1500")
+        window.focus_from.clear()
         window.focus_to.setText("3000")
         window.focus_step.setText("125")
         with patch.object(window.camera, "set_video_enabled", return_value=True), patch.object(
             window.calibration, "start", return_value=False
         ) as start:
             window.auto_calibrate.click()
-            start.assert_called_once_with(window._photo_dir, 170, 370, 7, autofocus=(1500, 3000, 125))
+            start.assert_called_once_with(window._photo_dir, 170, 370, 7, autofocus=True)
 
     def test_auto_calibration_launches_model_fit_on_spectrum_tab(self):
         window = self.window

@@ -45,7 +45,7 @@ def _check_calibration(path: Path) -> Path:
     return path
 
 
-def _build_calibration(sources: list[Path], focus_csv: Path | None, output: Path | None = None) -> Path:
+def _build_calibration(sources: list[Path], focus_samples: Path | None, output: Path | None = None) -> Path:
     from spectral_pipeline.calibrate import build
 
     if output is None:
@@ -56,7 +56,7 @@ def _build_calibration(sources: list[Path], focus_csv: Path | None, output: Path
         while output.exists():
             output = parent / f"calibration_model_{stamp}_{suffix}"
             suffix += 1
-    build(sources, output, focus_samples=focus_csv)
+    build(sources, output, focus_samples=focus_samples)
     return output / "calibration.json"
 
 
@@ -91,7 +91,7 @@ class _CalibrationDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Собрать калибровку по неоновым сериям")
         self.resize(560, 300)
-        self.focus_csv: Path | None = None
+        self.focus_samples: Path | None = None
         layout = QVBoxLayout(self)
         self.sources = QListWidget()
         self.sources.setAccessibleName("Серии снимков неона для калибровки")
@@ -107,7 +107,7 @@ class _CalibrationDialog(QDialog):
             inputs.addWidget(button)
         layout.addLayout(inputs)
         focus_row = QHBoxLayout()
-        choose_focus = QPushButton("Добавить замеры фокуса CSV…")
+        choose_focus = QPushButton("Добавить замеры фокуса…")
         choose_focus.clicked.connect(self._choose_focus)
         self.focus_name = QLabel("Без замеров фокуса")
         self.focus_name.setWordWrap(True)
@@ -150,10 +150,12 @@ class _CalibrationDialog(QDialog):
         self.confirm.setEnabled(self.sources.count() > 0)
 
     def _choose_focus(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Выберите CSV с замерами фокуса", filter="Таблицы CSV (*.csv)")
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Выберите файл с замерами фокуса", filter="Замеры фокуса (*.json *.csv)",
+        )
         if path:
-            self.focus_csv = Path(path)
-            self.focus_name.setText(self.focus_csv.name)
+            self.focus_samples = Path(path)
+            self.focus_name.setText(self.focus_samples.name)
 
 
 class SpectrumView(QWidget):
@@ -213,7 +215,7 @@ class SpectrumView(QWidget):
     def process_calibration(self, path: Path) -> bool:
         return self._submit(
             "calibration", "Автокалибровка: расчёт модели длины волны и фокуса…",
-            _build_calibration, [path], path / "focus_samples.csv", path,
+            _build_calibration, [path], path / "positions.json", path,
         )
 
     def _open_folder(self):
@@ -236,7 +238,7 @@ class SpectrumView(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._submit(
                 "calibration", "Калибровка по неоновым сериям…",
-                _build_calibration, dialog.scan_paths(), dialog.focus_csv,
+                _build_calibration, dialog.scan_paths(), dialog.focus_samples,
             )
         dialog.deleteLater()
 

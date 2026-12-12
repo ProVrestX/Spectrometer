@@ -29,6 +29,8 @@ def _groups(names, read, manifest=None):
             used = set()
             for entry in data["positions"]:
                 name = entry["file"]
+                if name is None:
+                    continue
                 p = float(entry["actual_encoder_ticks"])
                 if (
                     not isinstance(name, str) or not name or "/" in name or "\\" in name

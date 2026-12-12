@@ -376,7 +376,7 @@ def main():
     assemble = commands.add_parser("build")
     assemble.add_argument("archives", nargs="+", type=Path, help="Neon scans as ZIPs or folders")
     assemble.add_argument("--output", type=Path, default=RESULTS)
-    assemble.add_argument("--focus-samples", type=Path)
+    assemble.add_argument("--focus-samples", type=Path, help="Scan positions.json or a legacy focus CSV")
     assemble.add_argument("--panoramas", action="store_true", help="Save the optional annotated neon panoramas")
     by_position = commands.add_parser("position")
     by_position.add_argument("q", type=float)
