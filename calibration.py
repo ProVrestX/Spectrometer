@@ -1,4 +1,4 @@
-﻿"""Съёмка калибровки и спектра с остановкой призмы по энкодеру."""
+"""Съёмка калибровки и спектра с остановкой призмы по энкодеру."""
 
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -27,11 +27,15 @@ POSITION_TOLERANCE = 1  # SETPE может пересечь цель на мик
 POSITION_TIMEOUT_MS = 120_000
 VERIFY_TIMEOUT_MS = 5_000
 SETTLE_MS = 180
+MATRIX_SETTLE_MS = 90
 FRAME_TIMEOUT_MS = 5_000
-FOCUS_FRAMES = 3
+FOCUS_FRAMES = 2
 AUTO_FOCUS_START = 7400
+AUTO_FOCUS_MERCURY_START = 3500
 AUTO_FOCUS_COARSE_STEP = 500
-AUTO_FOCUS_REFINEMENTS = (100, 50)
+AUTO_FOCUS_WINDOW = 1500
+AUTO_FOCUS_REFINEMENTS = (200, 100)
+AUTO_FOCUS_EVERY_N = 2
 
 
 def scan_positions(start: int, end: int, step: int) -> list[int]:
@@ -152,6 +156,9 @@ class CalibrationController(QObject):
         self._focus_target: Callable[[int], int] | None = None
         self._autofocus = False
         self._line_focus = AUTO_FOCUS_START
+        self._visible_count = 0
+        self._focus_retry = False
+        self._has_focus = False
         self._reference_image: QImage | None = None
         self._focus_search: FocusSearch | None = None
         self._focus_scores: list[float] = []
@@ -227,6 +234,7 @@ class CalibrationController(QObject):
         measurement: bool = False,
         focus_target: Callable[[int], int] | None = None,
         autofocus: bool = False,
+        focus_start: int = AUTO_FOCUS_START,
     ) -> bool:
         if self._active or self._board.connection != "connected" or self._board.activity != "idle":
             return False
@@ -242,6 +250,8 @@ class CalibrationController(QObject):
                     _focus_position(focus_target, position)
             if autofocus and measurement:
                 raise ValueError("Поиск фокуса на каждой позиции доступен в режиме автокалибровки.")
+            if autofocus and (type(focus_start) is not int or not MATRIX_MIN <= focus_start <= MATRIX_MAX):
+                raise ValueError(f"Начальный фокус должен быть от {MATRIX_MIN} до {MATRIX_MAX} шагов.")
             output = self._make_output_dir(photo_dir)
         except (OSError, TypeError, ValueError) as error:
             mode = "Автокалибровка" if autofocus else self.mode_label
@@ -259,7 +269,10 @@ class CalibrationController(QObject):
         self._frame_count = 0
         self._focus_target = focus_target
         self._autofocus = autofocus
-        self._line_focus = AUTO_FOCUS_START
+        self._line_focus = focus_start if autofocus else AUTO_FOCUS_START
+        self._visible_count = 0
+        self._focus_retry = False
+        self._has_focus = False
         self._reference_image = None
         self._focus_search = None
         self._matrix_position = self._matrix_target = None
@@ -437,9 +450,12 @@ class CalibrationController(QObject):
         best = self._focus_search.best_position
         self._focus_search = None
         if best is None:
+            self._focus_retry = True
             self.log_message.emit("INFO", f"Автокалибровка: при {self._actual_position} тиках фокус не найден.")
             self._advance_position()
             return
+        self._focus_retry = False
+        self._has_focus = True
         self.log_message.emit("INFO", f"Автокалибровка: призма {self._actual_position} тиков, фокус {best} шагов")
         record = {**self._records[-1], "matrix_steps": best}
         self._write(record, None, update_focus=True)
@@ -463,7 +479,7 @@ class CalibrationController(QObject):
     def _settle_matrix(self) -> None:
         self._matrix_position = self._matrix_target
         self._stage = "settling_matrix"
-        self._timer.start(SETTLE_MS)
+        self._timer.start(MATRIX_SETTLE_MS)
 
     def _matrix_ready(self) -> None:
         if self._matrix_action == "next":
@@ -505,10 +521,28 @@ class CalibrationController(QObject):
                     self.log_message.emit("INFO", f"Автокалибровка: при {self._actual_position} тиках линия не видна. Идём дальше.")
                     self._save(None)
                     return
-                self._focus_search = FocusSearch(
-                    MATRIX_MIN, self._line_focus, AUTO_FOCUS_COARSE_STEP,
-                    refinements=AUTO_FOCUS_REFINEMENTS, descending=True, stop_coarse_early=True,
+                self._visible_count += 1
+                is_last = self._position_index == len(self._positions) - 1
+                should_focus = (
+                    self._visible_count == 1
+                    or is_last
+                    or self._focus_retry
+                    or (self._visible_count - 1) % AUTO_FOCUS_EVERY_N == 0
                 )
+                if should_focus:
+                    if self._has_focus:
+                        focus_lower = max(MATRIX_MIN, self._line_focus - AUTO_FOCUS_WINDOW)
+                        focus_upper = min(MATRIX_MAX, self._line_focus + AUTO_FOCUS_WINDOW)
+                        stop_on_misses = False
+                    else:
+                        focus_lower = MATRIX_MIN
+                        focus_upper = min(MATRIX_MAX, self._line_focus + AUTO_FOCUS_COARSE_STEP)
+                        stop_on_misses = True
+                    self._focus_search = FocusSearch(
+                        focus_lower, focus_upper, AUTO_FOCUS_COARSE_STEP,
+                        refinements=AUTO_FOCUS_REFINEMENTS, descending=True,
+                        stop_coarse_early=True, stop_on_misses=stop_on_misses,
+                    )
                 self._save(self._reference_image)
                 self._reference_image = None
                 return

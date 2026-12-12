@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from PySide6.QtCore import QRect, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QImage, QPainter
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -26,7 +27,7 @@ def _process_series(series: Path, calibration: Path) -> Path:
     from spectral_pipeline.spectrum import build_spectrum, draw_spectrum, write_spectrum_csv
 
     model = load_calibration(calibration)
-    spectrum = build_spectrum(series, model)
+    spectrum = build_spectrum(series, model, extrapolate=True)
     output = series / "spectrum_result" if series.is_dir() else series.with_name(f"{series.stem}_spectrum_result")
     output.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output) as temp:
@@ -45,7 +46,9 @@ def _check_calibration(path: Path) -> Path:
     return path
 
 
-def _build_calibration(sources: list[Path], focus_samples: Path | None, output: Path | None = None) -> Path:
+def _build_calibration(
+    sources: list[Path], focus_samples: Path | list[Path] | None, output: Path | None = None, lamp: str = "neon",
+) -> Path:
     from spectral_pipeline.calibrate import build
 
     if output is None:
@@ -56,7 +59,7 @@ def _build_calibration(sources: list[Path], focus_samples: Path | None, output: 
         while output.exists():
             output = parent / f"calibration_model_{stamp}_{suffix}"
             suffix += 1
-    build(sources, output, focus_samples=focus_samples)
+    build(sources, output, focus_samples=focus_samples, lamp=lamp)
     return output / "calibration.json"
 
 
@@ -89,12 +92,20 @@ class _SpectrumPreview(QWidget):
 class _CalibrationDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
-        self.setWindowTitle("Собрать калибровку по неоновым сериям")
-        self.resize(560, 300)
-        self.focus_samples: Path | None = None
+        self.setWindowTitle("Собрать калибровку по эталонным сериям")
+        self.resize(560, 330)
+        self.focus_samples: list[Path] | None = None
         layout = QVBoxLayout(self)
+        lamp_row = QHBoxLayout()
+        lamp_row.addWidget(QLabel("Лампа калибровки:"))
+        self.lamp = QComboBox()
+        self.lamp.addItem("Неон (585–725 нм)", "neon")
+        self.lamp.addItem("Ртуть (365–710 нм)", "mercury")
+        self.lamp.addItem("Неон + Ртуть (365–725 нм)", "neon+mercury")
+        lamp_row.addWidget(self.lamp, 1)
+        layout.addLayout(lamp_row)
         self.sources = QListWidget()
-        self.sources.setAccessibleName("Серии снимков неона для калибровки")
+        self.sources.setAccessibleName("Эталонные серии снимков для калибровки")
         layout.addWidget(self.sources, 1)
         inputs = QHBoxLayout()
         directory = QPushButton("Добавить папку…")
@@ -122,6 +133,9 @@ class _CalibrationDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def selected_lamp(self) -> str:
+        return self.lamp.currentData() or "neon"
+
     def scan_paths(self) -> list[Path]:
         return [Path(self.sources.item(index).text()) for index in range(self.sources.count())]
 
@@ -135,12 +149,12 @@ class _CalibrationDialog(QDialog):
         self.confirm.setEnabled(bool(current))
 
     def _add_directory(self):
-        path = QFileDialog.getExistingDirectory(self, "Выберите папку с неоновой серией")
+        path = QFileDialog.getExistingDirectory(self, "Выберите папку с эталонной серией")
         if path:
             self._add_paths([path])
 
     def _add_archives(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "Выберите неоновые серии", filter="Архивы ZIP (*.zip)")
+        paths, _ = QFileDialog.getOpenFileNames(self, "Выберите эталонные серии", filter="Архивы ZIP (*.zip)")
         self._add_paths(paths)
 
     def _remove_source(self):
@@ -150,12 +164,12 @@ class _CalibrationDialog(QDialog):
         self.confirm.setEnabled(self.sources.count() > 0)
 
     def _choose_focus(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Выберите файл с замерами фокуса", filter="Замеры фокуса (*.json *.csv)",
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Выберите файлы с замерами фокуса", filter="Замеры фокуса (*.json *.csv)",
         )
-        if path:
-            self.focus_samples = Path(path)
-            self.focus_name.setText(self.focus_samples.name)
+        if paths:
+            self.focus_samples = [Path(p) for p in paths]
+            self.focus_name.setText(", ".join(p.name for p in self.focus_samples))
 
 
 class SpectrumView(QWidget):
@@ -212,10 +226,10 @@ class SpectrumView(QWidget):
             "spectrum", f"Обработка серии {series.name}…", _process_series, series, self._calibration_path
         )
 
-    def process_calibration(self, path: Path) -> bool:
+    def process_calibration(self, path: Path, *, lamp: str = "neon") -> bool:
         return self._submit(
             "calibration", "Автокалибровка: расчёт модели длины волны и фокуса…",
-            _build_calibration, [path], path / "positions.json", path,
+            _build_calibration, [path], path / "positions.json", path, lamp,
         )
 
     def _open_folder(self):
@@ -237,8 +251,8 @@ class SpectrumView(QWidget):
         dialog = _CalibrationDialog(self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self._submit(
-                "calibration", "Калибровка по неоновым сериям…",
-                _build_calibration, dialog.scan_paths(), dialog.focus_samples,
+                "calibration", "Расчёт калибровки по выбранным сериям…",
+                _build_calibration, dialog.scan_paths(), dialog.focus_samples, None, dialog.selected_lamp(),
             )
         dialog.deleteLater()
 

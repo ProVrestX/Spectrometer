@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 from autofocus import AutofocusController, FOCUS_DEFAULT_STEP, MATRIX_MAX, MATRIX_MIN
 from board_protocol import LONG_MAX, MAX_MOVE_DELTA
 from board_serial import BoardSerial
-from calibration import CalibrationController, MAX_FRAMES_PER_POSITION
+from calibration import AUTO_FOCUS_MERCURY_START, CalibrationController, MAX_FRAMES_PER_POSITION
 from camera import CameraController
 from spectral_pipeline.focus import focus_position
 from spectrum_view import SpectrumView
@@ -40,7 +40,11 @@ from spectrum_view import SpectrumView
 
 PHOTO_DIR = Path(__file__).resolve().parent / "photo"
 CALIBRATION_FILE = Path(__file__).resolve().parent / "spectral_pipeline" / "reference_calibration.json"
-DEFAULT_CALIBRATION_RANGE = (155, 370)
+CALIBRATION_RANGES = {
+    "neon": (155, 370),
+    "mercury": (180, 685),
+}
+DEFAULT_CALIBRATION_RANGE = CALIBRATION_RANGES["neon"]
 SERIES_PHOTO_COUNT = 16
 SERIES_FRAME_TIMEOUT_MS = 5000
 ENABLE_PNG_COMPRESSION = True  # False — без сжатия (быстрее); True — уровень PNG_COMPRESSION
@@ -84,10 +88,20 @@ class WavelengthCalibration:
     q_min: float = -math.inf
     q_max: float = math.inf
     focus_model: dict | None = None
+    coefficients: tuple[float, ...] = ()
+    polynomial_origin: float = 0.0
+    polynomial_scale: float = 1.0
+
+    def _coefs(self) -> tuple[float, ...]:
+        return self.coefficients or (self.c0, self.c1, self.c2)
 
     def wavelength_nm(self, encoder: float, x: float) -> float:
         q = encoder + (self.x_max - x) / self.pixels_per_tick
-        return self.c0 + self.c1 * q + self.c2 * q * q
+        t = (q - self.polynomial_origin) / self.polynomial_scale
+        value = 0.0
+        for coef in reversed(self._coefs()):
+            value = value * t + coef
+        return value
 
     def frame_wavelengths_nm(self, encoder: float) -> tuple[float, float, float]:
         return (
@@ -96,25 +110,64 @@ class WavelengthCalibration:
             self.wavelength_nm(encoder, self.x_max),
         )
 
-    def encoder_for_center(self, wavelength: float) -> int:
+    def encoder_for_center(self, wavelength: float, *, extrapolate: bool = True) -> int:
         if not math.isfinite(wavelength) or wavelength <= 0:
             raise ValueError("Укажите положительную длину волны.")
         q0 = self.x_max / (2 * self.pixels_per_tick)
-        difference = wavelength - self.wavelength_nm(0, self.x_max / 2)
-        slope = self.c1 + 2 * self.c2 * q0
-        discriminant = slope * slope + 4 * self.c2 * difference
-        if slope == 0 or discriminant <= 0:
-            raise ValueError("Для этой длины волны нет однозначной позиции по калибровке.")
-        # Select the monotonic branch containing the physical encoder zero.
-        ticks = 2 * difference / (slope + math.copysign(math.sqrt(discriminant), slope))
+        coefs = self._coefs()
+        if len(coefs) <= 3 and self.polynomial_origin == 0.0 and self.polynomial_scale == 1.0:
+            difference = wavelength - self.wavelength_nm(0, self.x_max / 2)
+            slope = self.c1 + 2 * self.c2 * q0
+            discriminant = slope * slope + 4 * self.c2 * difference
+            if slope == 0 or discriminant <= 0:
+                raise ValueError("Для этой длины волны нет однозначной позиции по калибровке.")
+            # Select the monotonic branch containing the physical encoder zero.
+            ticks = 2 * difference / (slope + math.copysign(math.sqrt(discriminant), slope))
+        else:
+            def slope_at(p: float) -> float:
+                t = (p + q0 - self.polynomial_origin) / self.polynomial_scale
+                deriv = 0.0
+                for power, coef in enumerate(coefs[1:], 1):
+                    deriv += power * coef * (t ** (power - 1))
+                return deriv / self.polynomial_scale
+
+            p_max_limit = min(float(MAX_MOVE_DELTA), 5000.0)
+            if math.isfinite(self.q_min) and math.isfinite(self.q_max):
+                p_mid = min(p_max_limit, max(0.0, 0.5 * (self.q_min + self.q_max) - q0))
+            else:
+                p_mid = 270.0
+            slope_mid = slope_at(p_mid)
+            if slope_mid == 0.0:
+                raise ValueError("Для этой длины волны нет однозначной позиции по калибровке.")
+            p_lo = p_mid
+            while p_lo - 1.0 >= -0.5 and slope_at(p_lo - 1.0) * slope_mid > 0:
+                p_lo -= 1.0
+            if p_lo > -0.5 and slope_at(-0.5) * slope_mid > 0:
+                p_lo = -0.5
+            p_hi = p_mid
+            while p_hi + 1.0 <= p_max_limit and slope_at(p_hi + 1.0) * slope_mid > 0:
+                p_hi += 1.0
+            wl_lo = self.wavelength_nm(p_lo, self.x_max / 2.0)
+            wl_hi = self.wavelength_nm(p_hi, self.x_max / 2.0)
+            if not min(wl_lo, wl_hi) <= wavelength <= max(wl_lo, wl_hi):
+                raise ValueError("Длина волны вне диапазона пересчёта от нуля призмы.")
+            lo, hi = p_lo, p_hi
+            for _ in range(60):
+                mid = 0.5 * (lo + hi)
+                wl_mid = self.wavelength_nm(mid, self.x_max / 2.0)
+                if (wl_mid - wavelength) * slope_mid > 0:
+                    hi = mid
+                else:
+                    lo = mid
+            ticks = 0.5 * (lo + hi)
         if not math.isfinite(ticks) or not -0.5 <= ticks <= MAX_MOVE_DELTA:
             raise ValueError("Длина волны вне диапазона пересчёта от нуля призмы.")
-        if not self.q_min <= q0 + ticks <= self.q_max:
+        if not extrapolate and not self.q_min <= q0 + ticks <= self.q_max:
             raise ValueError("Длина волны вне диапазона выбранной калибровки.")
         return round(ticks)
 
     def matrix_target(self, encoder: int) -> int:
-        return round(focus_position(encoder, {"focus": self.focus_model}))
+        return round(focus_position(encoder, {"focus": self.focus_model}, extrapolate=True))
 
 
 def _load_wavelength_calibration(path: Path = CALIBRATION_FILE) -> WavelengthCalibration | None:
@@ -122,17 +175,27 @@ def _load_wavelength_calibration(path: Path = CALIBRATION_FILE) -> WavelengthCal
 
     try:
         data = load_calibration(path)
-        c0, c1, c2 = map(float, data["coefficients_nm_ascending"])
+        coefs = tuple(float(v) for v in data["coefficients_nm_ascending"])
         scale = float(data["polynomial_scale"])
         origin = float(data["polynomial_origin"])
-        scale_squared = scale * scale
+        if len(coefs) <= 3:
+            c0, c1 = coefs[0], coefs[1]
+            c2 = coefs[2] if len(coefs) == 3 else 0.0
+            scale_squared = scale * scale
+            return WavelengthCalibration(
+                x_max=float(data["right_edge_x_px"]),
+                pixels_per_tick=float(data["scale_px_per_position"]),
+                c0=c0 - c1 * origin / scale + c2 * origin * origin / scale_squared,
+                c1=c1 / scale - 2 * c2 * origin / scale_squared,
+                c2=c2 / scale_squared,
+                q_min=data["q_min"], q_max=data["q_max"], focus_model=data.get("focus"),
+            )
         return WavelengthCalibration(
             x_max=float(data["right_edge_x_px"]),
             pixels_per_tick=float(data["scale_px_per_position"]),
-            c0=c0 - c1 * origin / scale + c2 * origin * origin / scale_squared,
-            c1=c1 / scale - 2 * c2 * origin / scale_squared,
-            c2=c2 / scale_squared,
+            c0=0.0, c1=0.0, c2=0.0,
             q_min=data["q_min"], q_max=data["q_max"], focus_model=data.get("focus"),
+            coefficients=coefs, polynomial_origin=origin, polynomial_scale=scale,
         )
     except (OSError, ValueError, TypeError, KeyError, ZeroDivisionError):
         return None
@@ -255,6 +318,7 @@ class MainWindow(QMainWindow):
         self._series_futures: list[tuple[Path, Future[bool]]] = []
         self._save_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
         self._wavelength_calibration = _load_wavelength_calibration(CALIBRATION_FILE)
+        self._calibration_lamp = "neon"
 
         self._position_timer = QTimer(self)
         self._position_timer.setSingleShot(True)
@@ -403,6 +467,12 @@ class MainWindow(QMainWindow):
         self.move_encoder.setToolTip("Переместить призму по энкодеру (MOVPE)")
         prism_form.addRow("На сколько тиков", _hbox((self.encoder_delta, 1), self.move_encoder))
 
+        self.target_wavelength = _wavelength_input("Целевая длина волны в центре кадра, нм")
+        self.target_wavelength.setPlaceholderText("Например, 589.3")
+        self.goto_wavelength = QPushButton("Перейти")
+        self.goto_wavelength.setToolTip("Перейти к длине волны в центре кадра (SETPE)")
+        prism_form.addRow("Длина волны, нм", _hbox((self.target_wavelength, 1), self.goto_wavelength))
+
         self.microstep_mode = QComboBox()
         self.microstep_mode.setAccessibleName("Режим микрошага")
         self.microstep_mode.addItem("0 — крупный шаг", 0)
@@ -457,18 +527,23 @@ class MainWindow(QMainWindow):
 
         calibration_box = QGroupBox("Калибровочная съёмка")
         calibration_form = QFormLayout(calibration_box)
+        self.calibration_lamp = QComboBox()
+        self.calibration_lamp.addItem("Неон (585–725 нм)", "neon")
+        self.calibration_lamp.addItem("Ртуть (365–710 нм)", "mercury")
+        self.calibration_lamp.setAccessibleName("Лампа для калибровки")
         self.calibration_from = _number_input(-MAX_MOVE_DELTA, MAX_MOVE_DELTA, "Начало", "Начальная позиция калибровки")
         self.calibration_to = _number_input(-MAX_MOVE_DELTA, MAX_MOVE_DELTA, "Конец", "Конечная позиция калибровки")
         self.calibration_from.setText(str(DEFAULT_CALIBRATION_RANGE[0]))
         self.calibration_to.setText(str(DEFAULT_CALIBRATION_RANGE[1]))
         self.calibration_step = _number_input(1, MAX_MOVE_DELTA, "", "Шаг калибровки по энкодеру")
         self.calibration_step.setText("7")
+        calibration_form.addRow("Лампа", self.calibration_lamp)
         calibration_form.addRow("От / до, тики", _hbox((self.calibration_from, 1), (self.calibration_to, 1)))
         calibration_form.addRow("Шаг, тики", self.calibration_step)
         self.calibrate = QPushButton("Калибровка")
         self.calibrate.setToolTip("Снять опорные кадры с текущим фокусом")
         self.auto_calibrate = QPushButton("Автокалибровка")
-        self.auto_calibrate.setToolTip("Первая линия — старт на 7400, дальше — с последнего фокуса. Шаги 500, 100 и 50")
+        self.auto_calibrate.setToolTip("Первая линия — от стартового фокуса, дальше — предыдущий ± 1500. Шаги 500, 200 и 100")
         calibration_form.addRow(_hbox(self.calibrate, self.auto_calibrate))
 
         spectrum_box = QGroupBox("Измерение спектра")
@@ -558,6 +633,7 @@ class MainWindow(QMainWindow):
         self.automation_stop.clicked.connect(self._stop_board)
         self.calibrate.clicked.connect(self._start_calibration)
         self.auto_calibrate.clicked.connect(self._start_auto_calibration)
+        self.calibration_lamp.currentIndexChanged.connect(self._on_calibration_lamp_changed)
         self.measure_spectrum.clicked.connect(self._start_measurement)
         self.autofocus.clicked.connect(self._start_autofocus)
         self.init_board.clicked.connect(lambda: self.board.send("INIT"))
@@ -567,11 +643,12 @@ class MainWindow(QMainWindow):
         self.read_state.clicked.connect(lambda: self.board.send("READ?"))
         self.move.clicked.connect(lambda: self._send_number("MOVP", self.delta))
         self.move_encoder.clicked.connect(lambda: self._send_number("MOVPE", self.encoder_delta))
+        self.goto_wavelength.clicked.connect(self._goto_wavelength)
         self.set_speed.clicked.connect(lambda: self._send_number("SPEEDP", self.speed))
         self.set_microstep.clicked.connect(lambda: self.board.send("MS", self.microstep_mode.currentData()))
         self.matrix_move.clicked.connect(lambda: self._send_number("MOVM", self.matrix_delta))
         self.set_matrix_speed.clicked.connect(lambda: self._send_number("SPEEDM", self.matrix_speed))
-        for field in (self.delta, self.encoder_delta, self.speed, self.matrix_delta, self.matrix_speed):
+        for field in (self.delta, self.encoder_delta, self.target_wavelength, self.speed, self.matrix_delta, self.matrix_speed):
             field.textChanged.connect(self._update_board_controls)
         for field in (
             self.focus_from, self.focus_to, self.focus_step,
@@ -688,6 +765,9 @@ class MainWindow(QMainWindow):
         run_on = manual_idle and self.board.run == 1
         self.move.setEnabled(run_on and self.delta.hasAcceptableInput())
         self.move_encoder.setEnabled(run_on and self.encoder_delta.hasAcceptableInput())
+        self.goto_wavelength.setEnabled(
+            run_on and self._wavelength_calibration is not None and self.target_wavelength.hasAcceptableInput()
+        )
         self.matrix_move.setEnabled(run_on and self.matrix_delta.hasAcceptableInput())
         self.set_speed.setEnabled(manual_idle and self.speed.hasAcceptableInput())
         self.set_matrix_speed.setEnabled(manual_idle and self.matrix_speed.hasAcceptableInput())
@@ -723,6 +803,7 @@ class MainWindow(QMainWindow):
             self.focus_from, self.focus_to, self.focus_step,
         ))
         self.calibrate.setEnabled(calibration_ready)
+        self.calibration_lamp.setEnabled(scan_ready and not self.spectrum_view.busy)
         self.auto_calibrate.setEnabled(calibration_ready and not self.spectrum_view.busy)
         self.measure_spectrum.setEnabled(
             scan_ready and not self.spectrum_view.busy and self._wavelength_calibration is not None and all(field.hasAcceptableInput() for field in (
@@ -978,6 +1059,12 @@ class MainWindow(QMainWindow):
         self.camera_status.setText(message)
         self._update_camera_controls()
 
+    def _on_calibration_lamp_changed(self):
+        lamp = self.calibration_lamp.currentData() or "neon"
+        low, high = CALIBRATION_RANGES[lamp]
+        self.calibration_from.setText(str(low))
+        self.calibration_to.setText(str(high))
+
     def _start_calibration(self):
         self._start_operation(
             self.calibration, self._photo_dir, int(self.calibration_from.text()),
@@ -992,8 +1079,21 @@ class MainWindow(QMainWindow):
         if start == end:
             self.camera_status.setText("Для модели фокуса нужны разные позиции призмы.")
             return
+        lamp = self.calibration_lamp.currentData() or "neon"
+        self._calibration_lamp = lamp
+        extra = {}
+        if lamp == "mercury" and start >= 300:
+            focus_start = AUTO_FOCUS_MERCURY_START
+            cal = self._wavelength_calibration
+            if cal is not None and cal.focus_model is not None:
+                try:
+                    est = round(focus_position(start, {"focus": cal.focus_model}, extrapolate=True)) + 1000
+                    focus_start = min(MATRIX_MAX, max(1500, est))
+                except ValueError:
+                    pass
+            extra["focus_start"] = focus_start
         self._start_operation(
-            self.calibration, self._photo_dir, start, end, int(self.calibration_step.text()), autofocus=True,
+            self.calibration, self._photo_dir, start, end, int(self.calibration_step.text()), autofocus=True, **extra,
         )
 
     def _start_measurement(self):
@@ -1005,6 +1105,7 @@ class MainWindow(QMainWindow):
             end = calibration.encoder_for_center(float(self.spectrum_to.text()))
             if start == end:
                 raise ValueError("Границы диапазона дают одну позицию. Увеличьте диапазон длин волн.")
+            start, end = sorted((start, end))
         except ValueError as error:
             self.camera_status.setText(str(error))
             return
@@ -1014,17 +1115,34 @@ class MainWindow(QMainWindow):
             frames_per_position=int(self.spectrum_frames.text()), measurement=True, **focus_options,
         )
 
+    def _goto_wavelength(self):
+        calibration = self._wavelength_calibration
+        if calibration is None or not self.target_wavelength.hasAcceptableInput():
+            return
+        try:
+            ticks = calibration.encoder_for_center(float(self.target_wavelength.text()))
+        except ValueError as error:
+            message = str(error)
+            self.board_status.setText(message)
+            self.board_status.setVisible(True)
+            self._append_board_log("ERROR", message)
+            return
+        self.board.send("SETPE", ticks)
+
     def _on_calibration_file_changed(self, path: Path):
         self._wavelength_calibration = _load_wavelength_calibration(path)
         self.use_focus_model.setChecked(False)
         self._display_position()
-        self._update_automation_buttons()
+        self._update_board_controls()
 
     def _on_spectrum_saved(self, folder: Path):
         self.spectrum_view.process_scan(folder)
 
     def _on_calibration_saved(self, folder: Path):
-        self.spectrum_view.process_calibration(folder)
+        if self._calibration_lamp == "neon":
+            self.spectrum_view.process_calibration(folder)
+        else:
+            self.spectrum_view.process_calibration(folder, lamp=self._calibration_lamp)
 
     def _on_spectrum_busy_changed(self, busy: bool):
         if busy:

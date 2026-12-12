@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 
 from board_serial import BoardSerial
 from calibration import CalibrationController
-from spectral_pipeline.focus import fit_focus
+from spectral_pipeline.focus import fit_focus, focus_position
 from spectral_pipeline.frames import scan_sources
 from test_scan import FakeCamera, FakePort
 
@@ -80,7 +80,9 @@ class AutoCalibrationTest(unittest.TestCase):
         output, = self.folder.iterdir()
         return output / "positions.json"
 
-    def focus_and_capture(self, start_focus, best, *, visible=True):
+    def focus_and_capture(self, start_focus, best, *, visible=True, expect_focus=None):
+        if expect_focus is None:
+            expect_focus = visible
         sampled = []
 
         def score(_image):
@@ -104,14 +106,18 @@ class AutoCalibrationTest(unittest.TestCase):
                         self.assertEqual(sampled, [])
                     self.scan._on_timer()
                 elif self.scan._stage in {"move_ack", "run_off"}:
+                    upper = min(7400, start_focus + 1500)
                     self.assertEqual(self.scan._matrix_position, best if best is not None else start_focus)
                     moves = [int(cmd.split()[1]) for cmd in self.port.sent[sent:] if cmd.startswith("SETM ")]
-                    self.assertTrue(all(target <= start_focus for target in moves))
+                    self.assertTrue(all(target <= upper for target in moves))
                     self.assertNotIn(0, moves)
-                    if visible:
-                        self.assertEqual(sampled[0], start_focus)
+                    if expect_focus:
+                        self.assertEqual(sampled[0], upper)
                         if best is None:
-                            self.assertEqual(moves, [start_focus - 500, start_focus - 1000, start_focus])
+                            expected = [upper, upper - 500, upper - 1000, start_focus] if upper > start_focus else [
+                                start_focus - 500, start_focus - 1000, start_focus,
+                            ]
+                            self.assertEqual(moves, expected)
                     else:
                         self.assertEqual(sampled, [])
                         self.assertEqual(moves, [])
@@ -125,26 +131,30 @@ class AutoCalibrationTest(unittest.TestCase):
         self.scan.calibration_saved.connect(lambda output: completed.append((output, self.scan.active)))
         self.start_scan(end=42)
         self.reach(12)
-        self.focus_and_capture(7400, 6250)
+        self.focus_and_capture(7400, 6200)
         self.reach(22)
-        self.focus_and_capture(6250, None, visible=False)
+        self.focus_and_capture(6200, None, visible=False)
         self.reach(32)
-        self.focus_and_capture(6250, None)
+        self.focus_and_capture(6200, None, expect_focus=False)
         self.reach(42)
-        self.focus_and_capture(6250, 5400)
+        self.focus_and_capture(6200, 5400)
         manifest = self.manifest()
         self.assertEqual(completed, [])
         self.assertEqual(self.port.sent[-1], "RUN 0")
         self.port.feed("Run: 0")
         self.assertEqual(completed, [(manifest.parent, False)])
         self.assertEqual(self.port.sent.count("HOMEM"), 1)
-        self.assertEqual(self.port.sent.count("SETM 7400"), 1)
+        self.assertEqual(self.port.sent.count("SETM 7400"), 2)
         rows = json.loads(manifest.read_text(encoding="utf-8"))["positions"]
         self.assertEqual([row["target_encoder_ticks"] for row in rows], [12, 22, 32, 42])
-        self.assertEqual([row["matrix_steps"] for row in rows], [6250, None, None, 5400])
+        self.assertEqual([row["matrix_steps"] for row in rows], [6200, None, None, 5400])
         self.assertEqual([row["file"] for row in rows], ["12.png", None, "32.png", "42.png"])
         self.assertFalse((manifest.parent / "focus_samples.csv").exists())
-        self.assertEqual(fit_focus(manifest)["focus_positions"], [6250, 5400])
+        focus = fit_focus(manifest)
+        self.assertEqual(focus["type"], "polynomial")
+        self.assertAlmostEqual(focus_position(12, {"focus": focus}), 6200.0)
+        self.assertAlmostEqual(focus_position(27, {"focus": focus}), 5800.0)
+        self.assertAlmostEqual(focus_position(42, {"focus": focus}), 5400.0)
         with scan_sources(manifest.parent) as (frames, _):
             self.assertEqual(list(frames), [12, 32, 42])
 

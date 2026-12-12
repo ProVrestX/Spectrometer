@@ -18,12 +18,12 @@ SERIAL_NUMBER: str | None = None
 
 # Этап 1: отключение автоматики и разблокировка ручных настроек (UVC 1.1)
 AE_MODE = 4                       # 1=Manual, 2=Auto, 4=Shutter Priority, 8=Aperture Priority
-AE_PRIORITY = 1                   # 0=фиксированный FPS, 1=динамический FPS
+AE_PRIORITY = 0                   # 0=фиксированный FPS, 1=динамический FPS
 WHITE_BALANCE_TEMPERATURE_AUTO = 0  # 0=ручной ББ, 1=авто
 POWER_LINE_FREQUENCY = 1          # 0=выкл, 1=50 Гц, 2=60 Гц
 
 # Этап 2: выдержка, фиксированный ББ и минимум постобработки
-EXPOSURE_ABS = 500                # 5..2500 (~0.1 мс/ед.; 500 ≈ 50 мс)
+EXPOSURE_ABS = 5                # 5..2500 (~0.1 мс/ед.; 500 ≈ 50 мс)
 WHITE_BALANCE_TEMPERATURE = 4000  # 2800..6500 К
 GAIN = 1                          # 1..100 (1 — минимальный шум при стекинге)
 BRIGHTNESS = 128                  # 1..255
@@ -31,6 +31,22 @@ CONTRAST = 128                    # 1..255
 SATURATION = 128                  # 1..255
 GAMMA = 128                       # 1..255
 SHARPNESS = 1                     # 1..255 (1 — без искусственной резкости)
+
+# # Этап 1: отключение автоматики и разблокировка ручных настроек (UVC 1.1)
+# AE_MODE = 2                       # 1=Manual, 2=Auto, 4=Shutter Priority, 8=Aperture Priority
+# AE_PRIORITY = 1                   # 0=фиксированный FPS, 1=динамический FPS
+# WHITE_BALANCE_TEMPERATURE_AUTO = 0  # 0=ручной ББ, 1=авто
+# POWER_LINE_FREQUENCY = 1          # 0=выкл, 1=50 Гц, 2=60 Гц
+
+# # Этап 2: выдержка, фиксированный ББ и минимум постобработки
+# EXPOSURE_ABS = 5                # 5..2500 (~0.1 мс/ед.; 500 ≈ 50 мс)
+# WHITE_BALANCE_TEMPERATURE = 4650  # 2800..6500 К
+# GAIN = 50                          # 1..100 (1 — минимальный шум при стекинге)
+# BRIGHTNESS = 128                  # 1..255
+# CONTRAST = 128                    # 1..255
+# SATURATION = 128                  # 1..255
+# GAMMA = 128                       # 1..255
+# SHARPNESS = 128                     # 1..255 (1 — без искусственной резкости)
 
 RAW_CONTROLS: tuple[tuple[str, int], ...] = (
     ("ae_mode", AE_MODE),

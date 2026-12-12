@@ -48,7 +48,7 @@ class SpectrumPipelineTests(unittest.TestCase):
                 build([path / "neon.zip"], path / "model", focus_samples=focus_csv)
             saved = load_calibration(path / "model" / "calibration.json")
             self.assertAlmostEqual(saved["scale_px_per_position"], scale)
-            self.assertEqual(focus_position(250, saved), 1070)
+            self.assertAlmostEqual(focus_position(250, saved), 1070)
 
     def test_scan_shows_labelled_spectrum_and_preserves_input_precision(self):
         with TemporaryDirectory() as folder:
