@@ -116,7 +116,7 @@ class ScanTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             scan_positions(1, 3, 0)
 
-    def test_measurement_saves_mean_rgb16_at_each_stop(self):
+    def test_measurement_saves_sum_rgb16_at_each_stop(self):
         self.start_scan(12, 6, 4, frames_per_position=2, measurement=True)
         for target in (12, 8, 6):
             self.camera.frame((255, 255, 255))  # Motion frames are ignored.
@@ -131,6 +131,7 @@ class ScanTests(unittest.TestCase):
 
         folder, = self.root.iterdir()
         manifest = json.loads((folder / "positions.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["image_format"], "sum_rgb_uint16")
         records = manifest["positions"]
         self.assertEqual([row["actual_encoder_ticks"] for row in records], [12, 8, 6])
         self.assertEqual([row["file"] for row in records], ["1.png", "2.png", "3.png"])
@@ -139,7 +140,7 @@ class ScanTests(unittest.TestCase):
         length = struct.unpack_from(">I", png, 33)[0]
         self.assertEqual(png[37:41], b"IDAT")
         raw_pixels = zlib.decompress(png[41:41 + length])
-        self.assertEqual(struct.unpack_from(">3H", raw_pixels, 1), (386, 10923, 65535))
+        self.assertEqual(struct.unpack_from(">3H", raw_pixels, 1), (3, 85, 510))
 
     def test_out_of_range_aborts_and_keeps_captured_positions(self):
         self.start_scan(-10, -4, 4)

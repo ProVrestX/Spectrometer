@@ -1,9 +1,9 @@
 import math
-import os
-from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+
+import numpy as np
 
 from PySide6.QtCore import QLocale, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QDoubleValidator, QImage, QImageWriter, QIntValidator, QPainter
@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 from autofocus import AutofocusController, FOCUS_DEFAULT_STEP, MATRIX_MAX, MATRIX_MIN
 from board_protocol import LONG_MAX, MAX_MOVE_DELTA
 from board_serial import BoardSerial
-from calibration import AUTO_FOCUS_MERCURY_START, CalibrationController, MAX_FRAMES_PER_POSITION
+from calibration import AUTO_FOCUS_MERCURY_START, CalibrationController, MAX_FRAMES_PER_POSITION, _rgb8
 from camera import CameraController
 from spectral_pipeline.focus import focus_position
 from spectrum_view import SpectrumView
@@ -313,11 +313,10 @@ class MainWindow(QMainWindow):
         self._photo_dir = PHOTO_DIR
         self._operation_restore_video = False
         self._close_after_stop = False
-        self._series_dir: Path | None = None
+        self._series_output: Path | None = None
+        self._series_accumulator: np.ndarray | None = None
         self._series_saved = 0
         self._series_restore_video = False
-        self._series_futures: list[tuple[Path, Future[bool]]] = []
-        self._save_pool = ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
         self._wavelength_calibration = _load_wavelength_calibration(CALIBRATION_FILE)
         self._calibration_lamp = "neon"
 
@@ -590,8 +589,10 @@ class MainWindow(QMainWindow):
         self.take_photo = QPushButton("Сделать фото")
         self.toggle_video = QPushButton("Включить видео")
         self.save_photo = QPushButton("Сохранить фото")
-        self.save_series = QPushButton("Сохранить серию фото")
-        self.save_series.setToolTip(f"Сохранить серию из {SERIES_PHOTO_COUNT} кадров в {PHOTO_DIR.name}/frames_...")
+        self.save_series = QPushButton(f"Сумма {SERIES_PHOTO_COUNT} фото")
+        self.save_series.setToolTip(
+            f"Сделать {SERIES_PHOTO_COUNT} кадров, просуммировать (sum) и сохранить в {PHOTO_DIR.name}/sum_....png"
+        )
         layout.addLayout(_hbox(self.take_photo, self.toggle_video))
         layout.addLayout(_hbox(self.save_photo, self.save_series))
 
@@ -796,7 +797,7 @@ class MainWindow(QMainWindow):
     def _automation_available(self, operation):
         return self._active_operation() is None and operation.can_start(
             camera_ready=self._camera_ready,
-            capturing=self._capturing or self._series_dir is not None,
+            capturing=self._capturing or self._series_output is not None,
         )
 
     def _update_automation_buttons(self, *_):
@@ -886,8 +887,8 @@ class MainWindow(QMainWindow):
                 self._operation_restore_video = False
                 operation.abort("Камера отключена", stop_board=True)
                 return
-            if self._series_dir is not None:
-                self._finish_photo_series("Серия прервана: камера отключена")
+            if self._series_output is not None:
+                self._finish_photo_series("Сумма фото прервана: камера отключена")
                 return
             self._stop_video(restore_photo=True)
             self.camera_status.setText("Камера отключена")
@@ -923,7 +924,7 @@ class MainWindow(QMainWindow):
         self._update_camera_controls()
 
     def _update_camera_controls(self):
-        busy = self._active_operation() is not None or self._series_dir is not None
+        busy = self._active_operation() is not None or self._series_output is not None
         self.cameras.setEnabled(self._has_cameras and not busy)
         can_use = self._camera_ready and not self._capturing and not busy
         self.take_photo.setEnabled(can_use)
@@ -954,7 +955,7 @@ class MainWindow(QMainWindow):
         if not self._video_active:
             return
         self.photo.set_image(image)
-        if self._series_dir is not None:
+        if self._series_output is not None:
             self._handle_series_frame(image)
         elif self._active_operation() is None and not self.save_photo.isEnabled():
             self._update_camera_controls()
@@ -989,60 +990,70 @@ class MainWindow(QMainWindow):
             self.camera_status.setText("Не удалось сохранить фото")
 
     def _start_photo_series(self):
-        if self._series_dir is not None or self._active_operation() is not None or not self._camera_ready or self._capturing:
+        if self._series_output is not None or self._active_operation() is not None or not self._camera_ready or self._capturing:
             return
         restore_video = self._video_active
         if not self._video_active:
             if not self.camera.set_video_enabled(True):
                 return
             self._video_active = True
-        series_dir = _unique_path(self._photo_dir, f"frames_{datetime.now():%Y%m%d_%H%M%S}")
         try:
-            series_dir.mkdir(parents=True, exist_ok=True)
+            self._photo_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
             if not restore_video:
                 self._stop_video(restore_photo=True)
-            self.camera_status.setText("Не удалось создать папку для серии фото")
+            self.camera_status.setText("Не удалось создать папку для фото")
             self._update_camera_controls()
             return
-        self._series_dir = series_dir
+        self._series_output = _unique_path(self._photo_dir, f"sum_{datetime.now():%Y%m%d_%H%M%S}", ".png")
+        self._series_accumulator = None
         self._series_saved = 0
         self._series_restore_video = restore_video
-        self.camera_status.setText(f"Серия фото: 0/{SERIES_PHOTO_COUNT}…")
+        self.camera_status.setText(f"Сумма фото: 0/{SERIES_PHOTO_COUNT}…")
         self._update_camera_controls()
         self._series_timer.start()
 
     def _handle_series_frame(self, image: QImage):
-        self._last_photo = image
-        next_index = self._series_saved + 1
-        path = self._series_dir / f"{next_index}.png"
-        self._series_futures.append((path, self._save_pool.submit(_save_png, image, path)))
-        self._series_saved = next_index
+        try:
+            pixels = _rgb8(image)
+            if self._series_accumulator is None:
+                self._series_accumulator = pixels
+            elif self._series_accumulator.shape != pixels.shape:
+                raise ValueError("камера изменила размер кадра во время съёмки")
+            else:
+                self._series_accumulator += pixels
+        except (ValueError, MemoryError) as error:
+            self._finish_photo_series(f"Сумма фото прервана: {error}")
+            return
 
+        self._series_saved += 1
         if self._series_saved >= SERIES_PHOTO_COUNT:
             self._series_timer.stop()
-            failed = next((p for p, fut in self._series_futures if not fut.result()), None)
-            if failed is not None:
-                self._finish_photo_series(f"Серия прервана: не удалось сохранить {failed.name}")
+            summed = np.clip(self._series_accumulator, 0, 255).astype(np.uint8)
+            height, width, _ = summed.shape
+            summed_image = QImage(summed.data, width, height, width * 3, QImage.Format.Format_RGB888).copy()
+            output_path = self._series_output
+            if not _save_png(summed_image, output_path):
+                self._finish_photo_series(f"Сумма фото прервана: не удалось сохранить {output_path.name}")
             else:
-                folder = f"{self._photo_dir.name}/{self._series_dir.name}"
-                self._finish_photo_series(f"Серия сохранена ({self._series_saved} фото): {folder}")
+                self._last_photo = summed_image
+                self.photo.set_image(summed_image)
+                self._finish_photo_series(
+                    f"Сумма {self._series_saved} фото сохранена: {self._photo_dir.name}/{output_path.name}"
+                )
             return
 
         self._series_timer.start()
-        self.camera_status.setText(f"Серия фото: {self._series_saved}/{SERIES_PHOTO_COUNT}…")
+        self.camera_status.setText(f"Сумма фото: {self._series_saved}/{SERIES_PHOTO_COUNT}…")
 
     def _on_series_timeout(self):
-        if self._series_dir is not None:
-            self._finish_photo_series("Серия прервана: камера не передала кадр")
+        if self._series_output is not None:
+            self._finish_photo_series("Сумма фото прервана: камера не передала кадр")
 
     def _finish_photo_series(self, status: str):
         self._series_timer.stop()
-        for _, fut in self._series_futures:
-            if not fut.done() and not fut.cancel():
-                fut.result()
-        self._series_futures.clear()
-        self._series_dir = None
+        self._series_output = None
+        self._series_accumulator = None
         self._series_saved = 0
         if not self._series_restore_video:
             self._stop_video(restore_photo=True)
@@ -1057,8 +1068,8 @@ class MainWindow(QMainWindow):
             self._operation_restore_video = False
             operation.abort(message, stop_board=True)
             return
-        if self._series_dir is not None:
-            self._finish_photo_series(f"Серия прервана: {message}")
+        if self._series_output is not None:
+            self._finish_photo_series(f"Сумма фото прервана: {message}")
             return
         self._stop_video(restore_photo=True)
         self.camera_status.setText(message)
@@ -1211,14 +1222,11 @@ class MainWindow(QMainWindow):
                 self._stop_board()
             return
         self._series_timer.stop()
-        for _, fut in self._series_futures:
-            fut.cancel()
-        self._series_futures.clear()
-        self._series_dir = None
+        self._series_output = None
+        self._series_accumulator = None
         self.calibration.close()
         self.focus.close()
         self.spectrum_view.shutdown()
         self.camera.close()
         self.board.disconnect_port()
-        self._save_pool.shutdown(wait=True)
         super().closeEvent(event)
