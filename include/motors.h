@@ -59,7 +59,7 @@ const int MATRIX_Y_DIR = 31;
 
 // --- Параметры поиска нуля призмы (HOME) ---
 #define HOMING_APPROACH_SPEED       (-1500.0f) // Скорость поиска концевика MIN (шаг/с)
-#define HOMING_APPROACH_TIMEOUT_MS  20000UL   // Таймаут движения к концевику MIN при поиске нуля (мс)
+#define HOMING_APPROACH_TIMEOUT_MS  60000UL   // Таймаут движения к концевику MIN при поиске нуля (мс)
 #define HOMING_FINE_SPEED           500.0f    // Скорость точного доезда до первого тика энкодера (шаг/с)
 #define HOMING_FINE_TIMEOUT_MS      3000UL    // Таймаут точного доезда до первого тика энкодера (мс)
 #define HOMING_TARGET_ENC_POS       1L        // Целевая позиция энкодера перед финальным обнулением (тики)
