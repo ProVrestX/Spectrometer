@@ -1,0 +1,44 @@
+{
+  "source": "https://physics.nist.gov/PhysRefData/Handbook/Tables/mercurytable2.htm",
+  "lamp": "mercury",
+  "width_px": 2560,
+  "height_px": 1440,
+  "right_edge_x_px": 2559,
+  "reference_y_px": 720,
+  "scale_px_per_position": 120.6728357212114,
+  "tilt_dx_per_dy": 0.01318472235272034,
+  "q_min": 190.4,
+  "q_max": 679.8,
+  "wavelength_min_nm": 365.0153,
+  "wavelength_max_nm": 708.19,
+  "polynomial_origin": 435.0,
+  "polynomial_scale": 245.0,
+  "coefficients_nm_ascending": [
+    536.5909494822698,
+    -171.8141830090415,
+    0.22615557997097507,
+    -0.2674965429449652
+  ],
+  "reference_line_count": 10,
+  "peak_measurement_count": 26,
+  "fit_rmse_nm": 0.14420801147846346,
+  "leave_one_line_out_frame_rmse_nm": 0.23103468139719266,
+  "leave_one_line_out_frame_max_abs_nm": 0.5949426407244118,
+  "schema_version": 2,
+  "focus": {
+    "type": "polynomial",
+    "degree": 3,
+    "p_min": 180.0,
+    "p_max": 677.0,
+    "polynomial_origin": 428.5,
+    "polynomial_scale": 248.5,
+    "coefficients_steps_ascending": [
+      3319.842272126095,
+      -2408.5808576554896,
+      4329.784639020484,
+      2469.123247045128
+    ],
+    "sample_count": 27,
+    "fit_rmse_steps": 1073.9843489386699
+  }
+}
