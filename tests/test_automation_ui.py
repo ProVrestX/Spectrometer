@@ -57,15 +57,15 @@ class AutomationUITests(unittest.TestCase):
     def test_spectrum_passes_nm_boundaries_and_frame_count(self):
         window = self.window
         wavelength = window._wavelength_calibration.frame_wavelengths_nm
-        window.spectrum_from.setText(f"{wavelength(100)[1]:.3f}")
-        window.spectrum_to.setText(f"{wavelength(115)[1]:.3f}")
+        window.spectrum_from.setText(f"{wavelength(200)[1]:.3f}")
+        window.spectrum_to.setText(f"{wavelength(215)[1]:.3f}")
         window.spectrum_step.setText("8")
         window.spectrum_frames.setText("4")
         with patch.object(window.camera, "set_video_enabled", return_value=True), patch.object(
             window.calibration, "start", return_value=False
         ) as start:
             window.measure_spectrum.click()
-            start.assert_called_once_with(window._photo_dir, 100, 115, 8, frames_per_position=4, measurement=True)
+            start.assert_called_once_with(window._photo_dir, 200, 215, 8, frames_per_position=4, measurement=True)
 
     def test_autofocus_button_passes_matrix_limits(self):
         window = self.window

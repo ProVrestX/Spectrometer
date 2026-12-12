@@ -1,0 +1,27 @@
+{
+  "source": "https://physics.nist.gov/PhysRefData/Handbook/Tables/neontable2.htm",
+  "width_px": 2560,
+  "height_px": 1440,
+  "right_edge_x_px": 2559,
+  "reference_y_px": 720,
+  "scale_px_per_position": 124.53063139313021,
+  "tilt_dx_per_dy": 0.01937423658742834,
+  "q_min": 171.5,
+  "q_max": 370.0,
+  "wavelength_min_nm": 585.24879,
+  "wavelength_max_nm": 724.51666,
+  "polynomial_origin": 270,
+  "polynomial_scale": 100,
+  "coefficients_nm_ascending": [
+    655.6549115159906,
+    -70.23515854007694,
+    -0.24992917690869135
+  ],
+  "reference_line_count": 22,
+  "peak_measurement_count": 101,
+  "fit_rmse_nm": 0.06916662040907642,
+  "leave_one_line_out_frame_rmse_nm": 0.07238602732332423,
+  "leave_one_line_out_frame_max_abs_nm": 0.2284009370283684,
+  "schema_version": 2,
+  "focus": null
+}

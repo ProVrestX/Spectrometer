@@ -1,14 +1,17 @@
 ﻿"""Съёмка калибровки и спектра с остановкой призмы по энкодеру."""
 
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
 import json
+from operator import index as integer_index
 from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QImage
 
+from autofocus import MATRIX_MAX, MATRIX_MIN
 from board_protocol import MAX_MOVE_DELTA
 from board_serial import BoardSerial
 from camera import CameraController
@@ -55,6 +58,19 @@ def _rgb16(image: QImage) -> np.ndarray:
     return pixels[:, :, :3].astype(np.uint32)
 
 
+def _focus_position(focus_target: Callable[[int], int], encoder: int) -> int:
+    try:
+        value = focus_target(encoder)
+        if isinstance(value, (bool, np.bool_)):
+            raise TypeError("ожидалось целое число шагов матрицы")
+        position = integer_index(value)
+    except (ArithmeticError, LookupError, TypeError, ValueError) as error:
+        raise ValueError(f"Не удалось вычислить фокус при {encoder} тиках: {error}") from error
+    if not MATRIX_MIN <= position <= MATRIX_MAX:
+        raise ValueError(f"При {encoder} тиках фокус {position} вне диапазона {MATRIX_MIN}–{MATRIX_MAX}.")
+    return position
+
+
 def _save_position(path: Path, image: QImage | np.ndarray, count: int, manifest: dict) -> None:
     temporary_image = path.with_suffix(".png.tmp")
     manifest_path = path.parent / "positions.json"
@@ -86,6 +102,7 @@ class CalibrationController(QObject):
     board_status_changed = Signal(str)
     camera_status_changed = Signal(str)
     log_message = Signal(str, str)
+    spectrum_saved = Signal(object)
 
     def __init__(self, board: BoardSerial, camera: CameraController, parent: QObject | None = None):
         super().__init__(parent)
@@ -102,6 +119,10 @@ class CalibrationController(QObject):
         self._frame_count = 0
         self._discard_frame = False
         self._actual_position = 0
+        self._focus_target: Callable[[int], int] | None = None
+        self._matrix_position: int | None = None
+        self._matrix_target: int | None = None
+        self._matrix_reached = False
         self._write_task: Future | None = None
         self._current_record: dict | None = None
         self._save_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spectrometer-scan")
@@ -113,6 +134,7 @@ class CalibrationController(QObject):
         board.activity_changed.connect(self._on_activity_changed)
         board.command_completed.connect(self._on_command_completed)
         board.target_reached.connect(self._on_target_reached)
+        board.matrix_target_reached.connect(self._on_matrix_target_reached)
         board.limit_event.connect(self._on_limit_event)
         camera.video_frame_received.connect(self._on_video_frame)
 
@@ -132,6 +154,10 @@ class CalibrationController(QObject):
             detail = "остановка предыдущего движения"
         elif self._stage in {"home", "verify_home"}:
             detail = "поиск нуля призмы"
+        elif self._stage in {"home_matrix", "verify_matrix_home"}:
+            detail = "поиск нуля матрицы"
+        elif self._stage == "moving_matrix":
+            detail = f"установка фокуса, матрица → {self._matrix_target} шагов"
         elif self._stage == "run_off":
             detail = "выключение драйверов"
         else:
@@ -157,6 +183,7 @@ class CalibrationController(QObject):
         *,
         frames_per_position: int = 1,
         measurement: bool = False,
+        focus_target: Callable[[int], int] | None = None,
     ) -> bool:
         if self._active or self._board.connection != "connected" or self._board.activity != "idle":
             return False
@@ -165,6 +192,11 @@ class CalibrationController(QObject):
             positions = scan_positions(start, end, step)
             if measurement and (type(frames_per_position) is not int or not 1 <= frames_per_position <= MAX_FRAMES_PER_POSITION):
                 raise ValueError(f"Число кадров на позицию — от 1 до {MAX_FRAMES_PER_POSITION}.")
+            if focus_target is not None:
+                if not measurement:
+                    raise ValueError("Функция фокуса применяется при измерении спектра.")
+                for position in positions:
+                    _focus_position(focus_target, position)
             output = self._make_output_dir(photo_dir)
         except (OSError, ValueError) as error:
             self.camera_status_changed.emit(f"{self.mode_label}: {error}")
@@ -178,6 +210,9 @@ class CalibrationController(QObject):
         self._output_dir = output
         self._accumulator = None
         self._frame_count = 0
+        self._focus_target = focus_target
+        self._matrix_position = self._matrix_target = None
+        self._matrix_reached = False
         self.camera_status_changed.emit(f"{self.mode_label}: {output.parent.name}/{output.name}")
         self.log_message.emit("INFO", f"{self.mode_label}: {start} → {end} тиков, {len(positions)} позиций")
         self.active_changed.emit(True)
@@ -230,10 +265,23 @@ class CalibrationController(QObject):
         if self._stage == "verify_stop":
             self._send("home", "HOME")
         elif self._stage == "verify_home":
-            if self._board.run == 1:
-                self._send("coarse", "MS", 0)
-            else:
-                self._send("run_on", "RUN", 1)
+            if self._focus_target is not None:
+                self._send("home_matrix", "HOMEM")
+                return
+            self._enable_prism()
+        elif self._stage == "verify_matrix_home":
+            state = self._board.state
+            if state is None or state.x_steps != 0 or state.y_steps != 0 or state.sw_mat == 0:
+                self._fail("плата не подтвердила нулевую позицию матрицы")
+                return
+            self._matrix_position = 0
+            self._enable_prism()
+
+    def _enable_prism(self) -> None:
+        if self._board.run == 1:
+            self._send("coarse", "MS", 0)
+        else:
+            self._send("run_on", "RUN", 1)
 
     def _wait_for_idle(self, stage: str) -> None:
         self._stage = stage
@@ -254,6 +302,8 @@ class CalibrationController(QObject):
             self._wait_for_idle("verify_stop")
         elif self._stage == "home":
             self._wait_for_idle("verify_home")
+        elif self._stage == "home_matrix":
+            self._wait_for_idle("verify_matrix_home")
         elif self._stage == "run_on":
             self._send("coarse", "MS", 0)
         elif self._stage == "coarse":
@@ -262,12 +312,21 @@ class CalibrationController(QObject):
             self._stage = "moving"
             self._timer.start(POSITION_TIMEOUT_MS)
         elif self._stage == "read_position":
-            self._start_frames()
+            self._check_prism_position()
+        elif self._stage == "moving_matrix":
+            if self._matrix_reached:
+                self._settle_matrix()
+            else:
+                self._timer.start(POSITION_TIMEOUT_MS)
         elif self._stage == "run_off":
+            output = self._output_dir
+            measurement = self._measurement
             self._finish(
                 f"{self.mode_label}: сохранено {len(self._records)} фото в "
-                f"{self._output_dir.parent.name}/{self._output_dir.name}"
+                f"{output.parent.name}/{output.name}"
             )
+            if measurement:
+                self.spectrum_saved.emit(output)
 
     def _next_position(self) -> None:
         if len(self._records) == len(self._positions):
@@ -280,7 +339,7 @@ class CalibrationController(QObject):
             self._stage = "settling"
             self._timer.start(SETTLE_MS)
 
-    def _start_frames(self) -> None:
+    def _check_prism_position(self) -> None:
         position = self._board.position
         target = self._positions[len(self._records)]
         if position is None:
@@ -292,6 +351,34 @@ class CalibrationController(QObject):
             self._fail(f"заданная позиция {target}, фактическая {actual} тиков")
             return
         self._actual_position = actual
+        if self._focus_target is None:
+            self._start_frames()
+            return
+        try:
+            target = _focus_position(self._focus_target, actual)
+        except ValueError as error:
+            self._fail(str(error))
+            return
+        if target == self._matrix_position:
+            self._start_frames()
+            return
+        self._matrix_target = target
+        self._matrix_reached = False
+        self._send("moving_matrix", "SETM", target)
+
+    def _on_matrix_target_reached(self, x: int, y: int) -> None:
+        if not self._active or self._stage != "moving_matrix" or x != y or x != self._matrix_target:
+            return
+        self._matrix_reached = True
+        if not self._expected:
+            self._settle_matrix()
+
+    def _settle_matrix(self) -> None:
+        self._matrix_position = self._matrix_target
+        self._stage = "settling_matrix"
+        self._timer.start(SETTLE_MS)
+
+    def _start_frames(self) -> None:
         self._stage = "frames"
         self._frame_count = 0
         self._accumulator = None
@@ -336,6 +423,8 @@ class CalibrationController(QObject):
             "target_encoder_ticks": self._positions[index - 1],
             "actual_encoder_ticks": actual,
         }
+        if self._focus_target is not None:
+            record["matrix_steps"] = self._matrix_position
         manifest = {
             "format_version": 1,
             "mode": "spectrum" if self._measurement else "calibration",
@@ -369,7 +458,9 @@ class CalibrationController(QObject):
         self._next_position()
 
     def _on_limit_event(self, message: str) -> None:
-        if self._active and self._stage not in {"prepare", "verify_stop", "home", "verify_home"}:
+        if self._active and self._stage not in {
+            "prepare", "verify_stop", "home", "verify_home", "home_matrix", "verify_matrix_home"
+        }:
             self._fail(message)
 
     def _on_timer(self) -> None:
@@ -377,11 +468,14 @@ class CalibrationController(QObject):
             return
         if self._stage == "settling":
             self._send("read_position", "POS?")
+        elif self._stage == "settling_matrix":
+            self._start_frames()
         elif self._stage == "writing":
             self._poll_write()
         else:
             failure = {
                 "moving": "призма не подтвердила достижение позиции",
+                "moving_matrix": "матрица не подтвердила достижение фокуса",
                 "frames": "камера не передала свежий кадр",
             }.get(self._stage, "плата не подтвердила состояние")
             self._fail(failure)
@@ -395,6 +489,7 @@ class CalibrationController(QObject):
         self._active = False
         self._stage = self._expected = ""
         self._accumulator = None
+        self._focus_target = None
         self._current_record = None
         if self._write_task is not None:
             self._write_task.cancel()

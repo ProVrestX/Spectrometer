@@ -1,4 +1,3 @@
-import json
 import math
 import os
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -10,6 +9,7 @@ from PySide6.QtCore import QLocale, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QDoubleValidator, QImage, QImageWriter, QIntValidator, QPainter
 from PySide6.QtSerialPort import QSerialPortInfo
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QGroupBox,
@@ -32,11 +32,13 @@ from board_protocol import LONG_MAX, MAX_MOVE_DELTA
 from board_serial import BoardSerial
 from calibration import CalibrationController, MAX_FRAMES_PER_POSITION
 from camera import CameraController
+from spectral_pipeline.focus import focus_position
+from spectrum_view import SpectrumView
 
 # --- Настройки ---
 
 PHOTO_DIR = Path(__file__).resolve().parent / "photo"
-CALIBRATION_FILE = Path(__file__).resolve().parent / "calibration.json"
+CALIBRATION_FILE = Path(__file__).resolve().parent / "spectral_pipeline" / "reference_calibration.json"
 SERIES_PHOTO_COUNT = 16
 SERIES_FRAME_TIMEOUT_MS = 5000
 ENABLE_PNG_COMPRESSION = True  # False — без сжатия (быстрее); True — уровень PNG_COMPRESSION
@@ -77,6 +79,9 @@ class WavelengthCalibration:
     c0: float
     c1: float
     c2: float
+    q_min: float = -math.inf
+    q_max: float = math.inf
+    focus_model: dict | None = None
 
     def wavelength_nm(self, encoder: float, x: float) -> float:
         q = encoder + (self.x_max - x) / self.pixels_per_tick
@@ -102,28 +107,32 @@ class WavelengthCalibration:
         ticks = 2 * difference / (slope + math.copysign(math.sqrt(discriminant), slope))
         if not math.isfinite(ticks) or not -0.5 <= ticks <= MAX_MOVE_DELTA:
             raise ValueError("Длина волны вне диапазона пересчёта от нуля призмы.")
+        if not self.q_min <= q0 + ticks <= self.q_max:
+            raise ValueError("Длина волны вне диапазона выбранной калибровки.")
         return round(ticks)
+
+    def matrix_target(self, encoder: int) -> int:
+        return round(focus_position(encoder, {"focus": self.focus_model}))
 
 
 def _load_wavelength_calibration(path: Path = CALIBRATION_FILE) -> WavelengthCalibration | None:
+    from spectral_pipeline.calibrate import load_calibration
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        poly = data["wavelength_poly_nm"]
-        pixels_per_tick = float(data["pixels_per_tick"])
-        calibration = WavelengthCalibration(
-            x_max=float(data["x_max"]),
-            pixels_per_tick=pixels_per_tick,
-            c0=float(poly["c0"]),
-            c1=float(poly["c1"]),
-            c2=float(poly["c2"]),
+        data = load_calibration(path)
+        c0, c1, c2 = map(float, data["coefficients_nm_ascending"])
+        scale = float(data["polynomial_scale"])
+        origin = float(data["polynomial_origin"])
+        scale_squared = scale * scale
+        return WavelengthCalibration(
+            x_max=float(data["right_edge_x_px"]),
+            pixels_per_tick=float(data["scale_px_per_position"]),
+            c0=c0 - c1 * origin / scale + c2 * origin * origin / scale_squared,
+            c1=c1 / scale - 2 * c2 * origin / scale_squared,
+            c2=c2 / scale_squared,
+            q_min=data["q_min"], q_max=data["q_max"], focus_model=data.get("focus"),
         )
-        if (
-            calibration.x_max <= 0 or calibration.pixels_per_tick <= 0
-            or not all(math.isfinite(value) for value in (calibration.x_max, pixels_per_tick, calibration.c0, calibration.c1, calibration.c2))
-        ):
-            return None
-        return calibration
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, ZeroDivisionError):
         return None
 
 
@@ -322,7 +331,11 @@ class MainWindow(QMainWindow):
         contents.setStretchFactor(0, 1)
         contents.setSizes([490, 170])
         layout.addWidget(contents, 1)
-        self.setCentralWidget(central)
+        self.spectrum_view = SpectrumView(CALIBRATION_FILE, self)
+        self.main_tabs = QTabWidget()
+        self.main_tabs.addTab(central, "COM")
+        self.main_tabs.addTab(self.spectrum_view, "Спектр")
+        self.setCentralWidget(self.main_tabs)
 
     def _build_controls(self) -> QWidget:
         controls = QWidget()
@@ -458,6 +471,8 @@ class MainWindow(QMainWindow):
         self.spectrum_frames.setText(str(SERIES_PHOTO_COUNT))
         spectrum_form.addRow("Шаг, тики", self.spectrum_step)
         spectrum_form.addRow("Кадров на позицию", self.spectrum_frames)
+        self.use_focus_model = QCheckBox("Фокус по модели калибровки")
+        spectrum_form.addRow(self.use_focus_model)
         self.measure_spectrum = QPushButton("Измерить спектр")
         spectrum_form.addRow(self.measure_spectrum)
         return focus_box, calibration_box, spectrum_box
@@ -513,6 +528,9 @@ class MainWindow(QMainWindow):
         self.board.position_changed.connect(self._schedule_position)
         self.board.log_line.connect(self._append_board_log)
         self.board.command_completed.connect(self._board_command_completed)
+        self.calibration.spectrum_saved.connect(self._on_spectrum_saved)
+        self.spectrum_view.calibration_changed.connect(self._on_calibration_file_changed)
+        self.spectrum_view.busy_changed.connect(self._update_automation_buttons)
 
         for operation in (self.calibration, self.focus):
             operation.active_changed.connect(self._on_operation_active_changed)
@@ -687,10 +705,14 @@ class MainWindow(QMainWindow):
             self.calibration_from, self.calibration_to, self.calibration_step,
         )))
         self.measure_spectrum.setEnabled(
-            scan_ready and self._wavelength_calibration is not None and all(field.hasAcceptableInput() for field in (
+            scan_ready and not self.spectrum_view.busy and self._wavelength_calibration is not None and all(field.hasAcceptableInput() for field in (
                 self.spectrum_from, self.spectrum_to, self.spectrum_step, self.spectrum_frames,
             ))
         )
+        has_focus = self._wavelength_calibration is not None and self._wavelength_calibration.focus_model is not None
+        self.use_focus_model.setEnabled(scan_ready and has_focus)
+        if not has_focus:
+            self.use_focus_model.setChecked(False)
         self.autofocus.setEnabled(self._automation_available(self.focus) and all(field.hasAcceptableInput() for field in (
             self.focus_from, self.focus_to, self.focus_step,
         )))
@@ -945,20 +967,32 @@ class MainWindow(QMainWindow):
         )
 
     def _start_measurement(self):
-        if self._wavelength_calibration is None:
+        calibration = self._wavelength_calibration
+        if calibration is None or self.spectrum_view.busy:
             return
         try:
-            start = self._wavelength_calibration.encoder_for_center(float(self.spectrum_from.text()))
-            end = self._wavelength_calibration.encoder_for_center(float(self.spectrum_to.text()))
+            start = calibration.encoder_for_center(float(self.spectrum_from.text()))
+            end = calibration.encoder_for_center(float(self.spectrum_to.text()))
             if start == end:
                 raise ValueError("Границы диапазона дают одну позицию. Увеличьте диапазон длин волн.")
         except ValueError as error:
             self.camera_status.setText(str(error))
             return
+        focus_options = {"focus_target": calibration.matrix_target} if self.use_focus_model.isChecked() else {}
         self._start_operation(
             self.calibration, self._photo_dir, start, end, int(self.spectrum_step.text()),
-            frames_per_position=int(self.spectrum_frames.text()), measurement=True,
+            frames_per_position=int(self.spectrum_frames.text()), measurement=True, **focus_options,
         )
+
+    def _on_calibration_file_changed(self, path: Path):
+        self._wavelength_calibration = _load_wavelength_calibration(path)
+        self.use_focus_model.setChecked(False)
+        self._display_position()
+        self._update_automation_buttons()
+
+    def _on_spectrum_saved(self, folder: Path):
+        if self.spectrum_view.process_scan(folder):
+            self.main_tabs.setCurrentWidget(self.spectrum_view)
 
     def _start_autofocus(self):
         start, end, step = (int(field.text()) for field in (self.focus_from, self.focus_to, self.focus_step))
@@ -983,6 +1017,7 @@ class MainWindow(QMainWindow):
             self._update_board_controls()
 
     def _on_operation_active_changed(self, active: bool):
+        self.spectrum_view.set_acquisition_active(active)
         if not active:
             if not self._operation_restore_video:
                 self._stop_video(restore_photo=True)
@@ -1008,6 +1043,7 @@ class MainWindow(QMainWindow):
         self._series_dir = None
         self.calibration.close()
         self.focus.close()
+        self.spectrum_view.shutdown()
         self.camera.close()
         self.board.disconnect_port()
         self._save_pool.shutdown(wait=True)
