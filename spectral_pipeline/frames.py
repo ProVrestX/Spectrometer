@@ -89,8 +89,46 @@ def scan_sources(path):
         raise ValueError(f"{path.name}: invalid ZIP archive") from error
 
 
-def read_rgb(name, data):
-    """Read RGB as floating-point camera DN on the upstream 0–255 scale."""
+def scan_metadata(path):
+    """Return image_format and frames_per_position recorded in the scan manifest, if any."""
+    defaults = {"image_format": None, "frames_per_position": 1}
+    path = Path(path)
+    raw = None
+    if path.is_dir():
+        manifest_path = path / _MANIFEST
+        if manifest_path.is_file():
+            raw = manifest_path.read_bytes()
+    else:
+        try:
+            with ZipFile(path) as archive:
+                manifests = [
+                    member.filename for member in archive.infolist()
+                    if not member.is_dir()
+                    and "__MACOSX" not in PurePosixPath(member.filename).parts
+                    and PurePosixPath(member.filename).name == _MANIFEST
+                ]
+                if len(manifests) > 1:
+                    raise ValueError("Select an archive with a single scan manifest")
+                if manifests:
+                    raw = archive.read(manifests[0])
+        except BadZipFile as error:
+            raise ValueError(f"{path.name}: invalid ZIP archive") from error
+    if raw is None:
+        return defaults
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return defaults
+    if not isinstance(data, dict):
+        return defaults
+    return {
+        "image_format": data.get("image_format"),
+        "frames_per_position": data.get("frames_per_position", 1),
+    }
+
+
+def read_rgb(name, data, *, image_format=None):
+    """Read RGB as floating-point camera DN (or unscaled sum DN when image_format == 'sum_rgb_uint16')."""
     if data.startswith(_PNG_SIGNATURE) and data[24:25] == b"\x10":
         image = QImage.fromData(data, "PNG")
         if image.isNull() or image.depth() not in (16, 64):
@@ -102,6 +140,8 @@ def read_rgb(name, data):
             buffer=image.constBits(),
             strides=(image.bytesPerLine(), 8, 2),
         )
+        if image_format == "sum_rgb_uint16":
+            return pixels[:, :, :3].astype(np.float32)
         return pixels[:, :, :3].astype(np.float32) / 257
     try:
         with Image.open(BytesIO(data)) as image:

@@ -56,17 +56,17 @@ def scan_positions(start: int, end: int, step: int) -> list[int]:
     return positions
 
 
-def _rgb16(image: QImage) -> np.ndarray:
-    frame = image.convertToFormat(QImage.Format.Format_RGBX64)
+def _rgb8(image: QImage) -> np.ndarray:
+    frame = image.convertToFormat(QImage.Format.Format_RGB888)
     if frame.isNull():
-        raise ValueError("не удалось преобразовать кадр в RGB16")
+        raise ValueError("не удалось преобразовать кадр в RGB8")
     pixels = np.ndarray(
-        (frame.height(), frame.width(), 4),
-        dtype=np.uint16,
+        (frame.height(), frame.width(), 3),
+        dtype=np.uint8,
         buffer=frame.constBits(),
-        strides=(frame.bytesPerLine(), 8, 2),
+        strides=(frame.bytesPerLine(), 3, 1),
     )
-    return pixels[:, :, :3].astype(np.uint32)
+    return pixels.astype(np.uint32)
 
 
 def _has_spectral_line(image: QImage) -> bool:
@@ -94,9 +94,7 @@ def _focus_position(focus_target: Callable[[int], int], encoder: int) -> int:
         position = integer_index(value)
     except (ArithmeticError, LookupError, TypeError, ValueError) as error:
         raise ValueError(f"Не удалось вычислить фокус при {encoder} тиках: {error}") from error
-    if not MATRIX_MIN <= position <= MATRIX_MAX:
-        raise ValueError(f"При {encoder} тиках фокус {position} вне диапазона {MATRIX_MIN}–{MATRIX_MAX}.")
-    return position
+    return max(MATRIX_MIN, min(MATRIX_MAX, position))
 
 
 def _save_position(folder: Path, name: str | None, image: QImage | np.ndarray | None, count: int, manifest: dict) -> None:
@@ -109,7 +107,7 @@ def _save_position(folder: Path, name: str | None, image: QImage | np.ndarray | 
             if not image.save(str(temporary_image), "PNG"):
                 raise OSError(f"Не удалось сохранить {path.name}")
         elif image is not None:
-            rgb16 = ((image + count // 2) // count).astype(">u2")
+            rgb16 = np.clip(image, 0, 65535).astype(">u2")
             height, width, _ = rgb16.shape
             _write_png_rgb16(temporary_image, width, height, rgb16.tobytes())
         temporary_manifest.write_text(
@@ -570,7 +568,7 @@ class CalibrationController(QObject):
         count = self._frames_per_position
         if self._measurement:
             try:
-                pixels = _rgb16(image)
+                pixels = _rgb8(image)
                 if self._accumulator is None:
                     self._accumulator = pixels
                 elif self._accumulator.shape != pixels.shape:
@@ -610,7 +608,7 @@ class CalibrationController(QObject):
         manifest = {
             "format_version": 1,
             "mode": "spectrum" if self._measurement else "calibration",
-            "image_format": "mean_rgb_uint16" if self._measurement else "camera_png",
+            "image_format": "sum_rgb_uint16" if self._measurement else "camera_png",
             "frames_per_position": self._frames_per_position,
             "positions": [*previous, record],
         }

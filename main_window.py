@@ -167,7 +167,8 @@ class WavelengthCalibration:
         return round(ticks)
 
     def matrix_target(self, encoder: int) -> int:
-        return round(focus_position(encoder, {"focus": self.focus_model}, extrapolate=True))
+        value = round(focus_position(encoder, {"focus": self.focus_model}, extrapolate=True))
+        return max(MATRIX_MIN, min(MATRIX_MAX, value))
 
 
 def _load_wavelength_calibration(path: Path = CALIBRATION_FILE) -> WavelengthCalibration | None:

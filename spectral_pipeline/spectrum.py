@@ -8,7 +8,7 @@ import numpy as np
 from scipy.signal import find_peaks
 
 from .calibrate import describe_scan, stitch, subpixel_peak, load_calibration, wavelength
-from .frames import scan_sources
+from .frames import scan_metadata, scan_sources
 
 DEFAULT_PROMINENCE = 18.0
 
@@ -19,6 +19,10 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
         raise ValueError("Use at least three samples and a positive, finite prominence")
     scan = Path(scan)
     span = calibration["right_edge_x_px"] / calibration["scale_px_per_position"]
+    metadata = scan_metadata(scan)
+    image_format = metadata.get("image_format")
+    frame_divisor = float(metadata.get("frames_per_position") or 1) if image_format == "sum_rgb_uint16" else 1.0
+    frame_divisor = max(frame_divisor, 1.0)
     with scan_sources(scan) as (groups, read):
         lower, upper = min(groups), max(groups) + span
         if not extrapolate:
@@ -28,23 +32,26 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
         if lower >= upper or not relevant:
             raise ValueError("The scan has no coverage inside the chosen calibration range")
         # Decode and stitch one actual position at a time; large scans need not be held in memory.
-        frames = describe_scan(relevant, read, profiles=False)
-        q, signal, image, covered = stitch(scan.stem, frames, calibration, samples, bounds=(lower, upper))
+        frames = describe_scan(relevant, read, profiles=False, image_format=image_format)
+        q, signal, image, covered = stitch(
+            scan.stem, frames, calibration, samples, bounds=(lower, upper), signal_scale=frame_divisor,
+        )
     valid = covered.any(axis=0)
     counts = covered.sum(axis=0)
-    rgb = signal.sum(axis=0) / np.maximum(counts[:, None], 1)
-    rgb[~valid] = np.nan
+    rgb_raw = signal.sum(axis=0) / np.maximum(counts[:, None], 1)
+    rgb_raw[~valid] = np.nan
     nm = wavelength(q, calibration, extrapolate=extrapolate)
     if not (np.all(np.diff(nm) > 0) or np.all(np.diff(nm) < 0)):
         raise ValueError("The wavelength calibration must be monotonic over the scan")
     peak_positions = []
     changes = np.flatnonzero(np.diff(np.r_[False, valid, False]))
-    # Keep nearby shoulders from appearing as separate labels at the default sampling density.
-    distance = max(1, round(0.3 * (samples - 1) / abs(nm[-1] - nm[0])))
+    # Detect lines on the un-averaged sum16 signal before normalizing to per-frame DN.
+    distance = max(1, round(0.15 * (samples - 1) / abs(nm[-1] - nm[0])))
     for start, stop in changes.reshape(-1, 2):
-        profile = rgb[start:stop].sum(axis=1)
+        profile = rgb_raw[start:stop].sum(axis=1)
         peaks, _ = find_peaks(profile, prominence=prominence, distance=distance)
         peak_positions.extend(start + subpixel_peak(profile, peak) for peak in peaks)
+    rgb = rgb_raw / frame_divisor
     centers = np.interp(peak_positions, np.arange(samples), q)
     return {
         "position": q, "wavelength_nm": nm, "rgb_signal": rgb, "covered": valid, "image": image,

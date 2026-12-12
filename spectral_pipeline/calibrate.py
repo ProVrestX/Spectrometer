@@ -12,7 +12,7 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy.ndimage import gaussian_filter1d, zoom
 from scipy.signal import find_peaks
 from .focus import fit_focus, focus_position
-from .frames import read_rgb, scan_sources
+from .frames import read_rgb, scan_metadata, scan_sources
 
 WIDTH, HEIGHT = 2560, 1440
 REFERENCE_Y = 720
@@ -63,8 +63,8 @@ MEASUREMENT_ROWS = [300, 600, REFERENCE_Y, 950, 1150]
 STRIP_START, STRIP_END, ROW_BIN = 450, 1050, 5
 
 
-def _describe_frame(name, data, *, profiles, strips):
-    rgb = read_rgb(name, data)
+def _describe_frame(name, data, *, profiles, strips, image_format=None):
+    rgb = read_rgb(name, data, image_format=image_format)
     height, width = rgb.shape[:2]
     if (width, height) != (WIDTH, HEIGHT):
         if width < 2 or height < 2 or width * HEIGHT != height * WIDTH:
@@ -76,12 +76,12 @@ def _describe_frame(name, data, *, profiles, strips):
     return row_profiles, strip
 
 
-def describe_scan(groups, read, *, profiles=True, strips=True):
+def describe_scan(groups, read, *, profiles=True, strips=True, image_format=None):
     """Average repeated actual encoder positions before stitching or fitting."""
     for position, names in groups.items():
-        row_profiles, strip = _describe_frame(names[0], read(names[0]), profiles=profiles, strips=strips)
+        row_profiles, strip = _describe_frame(names[0], read(names[0]), profiles=profiles, strips=strips, image_format=image_format)
         for name in names[1:]:
-            next_profile, next_strip = _describe_frame(name, read(name), profiles=profiles, strips=strips)
+            next_profile, next_strip = _describe_frame(name, read(name), profiles=profiles, strips=strips, image_format=image_format)
             if profiles:
                 row_profiles += next_profile
             if strips:
@@ -96,8 +96,9 @@ def describe_scan(groups, read, *, profiles=True, strips=True):
 
 def read_scan(path, *, profiles=True, strips=True):
     """Read frames ordered by actual encoder position at each frame's right edge."""
+    image_format = scan_metadata(path).get("image_format")
     with scan_sources(path) as (groups, read):
-        return dict(describe_scan(groups, read, profiles=profiles, strips=strips))
+        return dict(describe_scan(groups, read, profiles=profiles, strips=strips, image_format=image_format))
 
 
 def subpixel_peak(signal, x):
@@ -441,7 +442,7 @@ def pixel_position(frame_position, x, y, model):
     return frame_position + (model["right_edge_x_px"] - x + dx) / model["scale_px_per_position"]
 
 
-def _estimate_frame_offsets(positions, frames_rgb, scale, tilt):
+def _estimate_frame_offsets(positions, frames_rgb, scale, tilt, *, min_amp=1.5):
     """Align overlapping frames via spatial-derivative cross-correlation."""
     n = len(positions)
     if n < 2:
@@ -486,7 +487,7 @@ def _estimate_frame_offsets(positions, frames_rgb, scale, tilt):
             g2 = grads[i + 1][lo1 + d_int : hi1 + d_int]
             a1 = float(np.max(np.abs(g1)))
             a2 = float(np.max(np.abs(g2)))
-            if a1 < 1.5 or a2 < 1.5:
+            if a1 < min_amp or a2 < min_amp:
                 continue
             max_amp = max(max_amp, min(a1, a2))
             denom = float(np.linalg.norm(g1) * np.linalg.norm(g2))
@@ -494,7 +495,7 @@ def _estimate_frame_offsets(positions, frames_rgb, scale, tilt):
                 corrs[k] = float(np.dot(g1, g2) / denom)
         best_k = int(np.argmax(corrs))
         best_corr = float(corrs[best_k])
-        if not (0 < best_k < len(corrs) - 1) or max_amp < 1.5 or best_corr < 0.80 or best_corr - float(np.median(corrs)) < 0.20:
+        if not (0 < best_k < len(corrs) - 1) or max_amp < min_amp or best_corr < 0.80 or best_corr - float(np.median(corrs)) < 0.20:
             continue
         left, center, right = corrs[best_k - 1], corrs[best_k], corrs[best_k + 1]
         curvature = left - 2 * center + right
@@ -511,7 +512,7 @@ def _estimate_frame_offsets(positions, frames_rgb, scale, tilt):
     return np.clip(np.linalg.solve(A, b), -1.5, 1.5)
 
 
-def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=False):
+def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=False, signal_scale=1.0):
     items = sorted((float(p), strip) for p, (_, strip) in (frames.items() if isinstance(frames, dict) else frames))
     x_scale = (WIDTH - 1) / (model["width_px"] - 1)
     y_scale = (HEIGHT - 1) / (model["height_px"] - 1)
@@ -530,7 +531,7 @@ def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=F
         # Subtract per-frame ambient baseline while preserving line colors and wide wings.
         baseline = np.percentile(smooth, 5, axis=(0, 1), keepdims=True)
         cleaned.append(np.maximum(smooth - baseline, 0.0))
-    offsets = _estimate_frame_offsets(positions, cleaned, scale, tilt)
+    offsets = _estimate_frame_offsets(positions, cleaned, scale, tilt, min_amp=1.5 * float(np.sqrt(max(signal_scale, 1.0))))
     merged = np.zeros((len(rows), span_px, 3), dtype=np.float64)
     weights = np.zeros(merged.shape[:2], dtype=np.float64)
     for (p, _), frame_rgb, offset in zip(items, cleaned, offsets):
@@ -551,7 +552,8 @@ def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=F
         merged[:, cols] += color * weight[..., None]
         weights[:, cols] += weight
     result = merged / np.maximum(weights[..., None], 1e-10)
-    rgb = (255.0 * (np.clip(result, 0.0, 255.0) / 255.0) ** 0.65).clip(0, 255).astype(np.uint8)
+    display = result / max(float(signal_scale), 1.0)
+    rgb = (255.0 * (np.clip(display, 0.0, 255.0) / 255.0) ** 0.65).clip(0, 255).astype(np.uint8)
     return q, result, Image.fromarray(rgb), weights > 0
 
 

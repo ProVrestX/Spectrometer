@@ -6,7 +6,7 @@ import unittest
 from PySide6.QtWidgets import QApplication
 
 from board_serial import BoardSerial
-from calibration import CalibrationController
+from calibration import CalibrationController, _focus_position
 from test_scan import FakeCamera, FakePort
 
 
@@ -50,14 +50,13 @@ class ScanFocusTests(unittest.TestCase):
         self.scan._write_task.result(timeout=3)
         self.scan._on_timer()
 
-    def test_rejects_outside_focus_before_moving_or_creating_output(self):
-        initial = self.port.sent.copy()
-        self.assertFalse(self.scan.start(
+    def test_clamps_outside_focus_to_matrix_bounds(self):
+        self.assertEqual(_focus_position(lambda _: 8051, 23), 7400)
+        self.assertEqual(_focus_position(lambda _: -50, 23), 0)
+        self.assertTrue(self.scan.start(
             self.directory, 12, 6, 4, measurement=True,
-            focus_target=lambda encoder: 7401 if encoder == 8 else 300,
+            focus_target=lambda encoder: 7401 if encoder == 8 else -10,
         ))
-        self.assertEqual(self.port.sent, initial)
-        self.assertEqual(list(self.directory.iterdir()), [])
 
     def test_focus_tracks_actual_encoder_and_reports_completed_run(self):
         finished = []

@@ -19,7 +19,7 @@ PRODUCT_ID = 0x0103
 SERIAL_NUMBER: str | None = None
 
 # Этап 1: отключение автоматики и разблокировка ручных настроек (UVC 1.1)
-AE_MODE = 4                       # 1=Manual, 2=Auto, 4=Shutter Priority, 8=Aperture Priority
+AE_MODE = 2                       # 1=Manual, 2=Auto, 4=Shutter Priority, 8=Aperture Priority
 AE_PRIORITY = 0                   # 0=фиксированный FPS, 1=динамический FPS
 WHITE_BALANCE_TEMPERATURE_AUTO = 0  # 0=ручной ББ, 1=авто
 POWER_LINE_FREQUENCY = 1          # 0=выкл, 1=50 Гц, 2=60 Гц
