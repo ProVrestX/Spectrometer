@@ -126,6 +126,8 @@ class AutofocusTest(unittest.TestCase):
         self.sample(100, blurred)
         self.sample(200, sharp)
         self.sample(300, blurred)
+        self.sample(150, blurred)
+        self.sample(250, blurred)
         self.assertEqual(self.port.sent[-1], "SETM 200")
         self.port.receive("Matrix(X+Y) reached target: X=200, Y=200")
         self.assertEqual(self.port.sent[-1], "SETM 200")

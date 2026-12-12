@@ -129,6 +129,7 @@ class CalibrationController(QObject):
         self._expected = ""
         self._measurement = False
         self._positions: list[int] = []
+        self._position_index = 0
         self._records: list[dict] = []
         self._frames_per_position = 1
         self._output_dir: Path | None = None
@@ -139,7 +140,6 @@ class CalibrationController(QObject):
         self._focus_target: Callable[[int], int] | None = None
         self._autofocus: tuple[int, int, int] | None = None
         self._focus_search: FocusSearch | None = None
-        self._focus_hint: int | None = None
         self._focus_scores: list[float] = []
         self._matrix_position: int | None = None
         self._matrix_target: int | None = None
@@ -186,7 +186,7 @@ class CalibrationController(QObject):
         elif self._stage == "run_off":
             detail = "выключение драйверов"
         else:
-            index = len(self._records)
+            index = self._position_index
             detail = f"позиция {index + 1}/{len(self._positions)} ({self._positions[index]} тиков)"
         return f"{self.mode_label}: {detail}…"
 
@@ -242,6 +242,7 @@ class CalibrationController(QObject):
         self._active = True
         self._stage = "prepare"
         self._positions = positions
+        self._position_index = 0
         self._records = []
         self._frames_per_position = frames_per_position if measurement else 1
         self._output_dir = output
@@ -250,7 +251,6 @@ class CalibrationController(QObject):
         self._focus_target = focus_target
         self._autofocus = autofocus
         self._focus_search = None
-        self._focus_hint = None
         self._matrix_position = self._matrix_target = None
         self._matrix_reached = False
         self.camera_status_changed.emit(f"{self.mode_label}: {output.parent.name}/{output.name}")
@@ -362,20 +362,26 @@ class CalibrationController(QObject):
             output = self._output_dir
             measurement = self._measurement
             autocalibration = self._autofocus is not None
-            self._finish(
-                f"{self.mode_label}: сохранено {len(self._records)} фото в "
-                f"{output.parent.name}/{output.name}"
-            )
+            message = f"{self.mode_label}: сохранено {len(self._records)} фото в {output.parent.name}/{output.name}"
+            fit_ready = False
+            if autocalibration:
+                skipped = len(self._positions) - len(self._records)
+                if skipped:
+                    message += f". Пропущено точек без линии: {skipped}"
+                fit_ready = len({row["actual_encoder_ticks"] for row in self._records}) >= 2
+                if not fit_ready:
+                    message += ". Для расчёта модели нужны кадры с линиями хотя бы в двух разных позициях."
+            self._finish(message)
             if measurement:
                 self.spectrum_saved.emit(output)
-            elif autocalibration:
+            elif fit_ready:
                 self.calibration_saved.emit(output)
 
     def _next_position(self) -> None:
-        if len(self._records) == len(self._positions):
+        if self._position_index == len(self._positions):
             self._send("run_off", "RUN", 0)
         else:
-            self._send("move_ack", "SETPE", self._positions[len(self._records)])
+            self._send("move_ack", "SETPE", self._positions[self._position_index])
 
     def _on_target_reached(self) -> None:
         if self._active and self._stage == "moving":
@@ -384,7 +390,7 @@ class CalibrationController(QObject):
 
     def _check_prism_position(self) -> None:
         position = self._board.position
-        target = self._positions[len(self._records)]
+        target = self._positions[self._position_index]
         if position is None:
             self._fail("плата не сообщила позицию перед съёмкой")
             return
@@ -395,7 +401,7 @@ class CalibrationController(QObject):
             return
         self._actual_position = actual
         if self._autofocus is not None:
-            self._focus_search = FocusSearch(*self._autofocus, self._focus_hint)
+            self._focus_search = FocusSearch(*self._autofocus)
             self._advance_focus()
             return
         if self._focus_target is None:
@@ -414,11 +420,12 @@ class CalibrationController(QObject):
             self._move_matrix(target)
             return
         best = self._focus_search.best_position
-        if best is None:
-            self._fail(f"При {self._actual_position} тиках камера не видит достаточно резких линий спектра")
-            return
-        self._focus_hint = best
         self._focus_search = None
+        if best is None:
+            self.log_message.emit("INFO", f"Автокалибровка: при {self._actual_position} тиках линия не видна. Идём дальше.")
+            self._position_index += 1
+            self._next_position()
+            return
         self.log_message.emit("INFO", f"Автокалибровка: призма {self._actual_position} тиков, фокус {best} шагов")
         self._move_matrix(best)
 
@@ -513,7 +520,7 @@ class CalibrationController(QObject):
         record = {
             "index": index,
             "file": name,
-            "target_encoder_ticks": self._positions[index - 1],
+            "target_encoder_ticks": self._positions[self._position_index],
             "actual_encoder_ticks": actual,
         }
         if self._focus_target is not None or self._autofocus is not None:
@@ -549,6 +556,7 @@ class CalibrationController(QObject):
             f"{self.mode_label}: {self._output_dir.name}/{self._current_record['file']}"
         )
         self._current_record = None
+        self._position_index += 1
         self._next_position()
 
     def _on_limit_event(self, message: str) -> None:

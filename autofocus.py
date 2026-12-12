@@ -9,6 +9,7 @@ from PySide6.QtGui import QImage
 
 from board_serial import BoardSerial
 from camera import CameraController
+from focus_search import FocusSearch
 
 
 MATRIX_MIN = 0
@@ -53,12 +54,10 @@ class AutofocusController(QObject):
         super().__init__(parent)
         self._board = board
         self._stage = ""
-        self._positions: list[int] = []
-        self._index = 0
+        self._search: FocusSearch | None = None
         self._target = 0
         self._current = 0
         self._best_position: int | None = None
-        self._best_score = -math.inf
         self._frames = 0
         self._scores: list[float] = []
         self._acknowledged = False
@@ -93,7 +92,7 @@ class AutofocusController(QObject):
         if self._stage in {"moving", "settling", "capturing"}:
             if self._returning:
                 return f"Автофокус: возврат матрицы к позиции {self._target}"
-            return f"Автофокус: матрица {self._target}, точка {self._index + 1}/{len(self._positions)}"
+            return f"Автофокус: оценка резкости в позиции {self._target}"
         if self._stage in {"run", "finish"}:
             return "Автофокус: настройка привода…"
         return ""
@@ -112,11 +111,9 @@ class AutofocusController(QObject):
             self.camera_status_changed.emit("Автофокус: укажите возрастающий диапазон матрицы 0–7400 и шаг больше нуля")
             return False
 
-        self._positions = list(range(minimum, maximum, step)) + [maximum]
-        self._index = 0
+        self._search = FocusSearch(minimum, maximum, step)
         self._current = 0
         self._best_position = None
-        self._best_score = -math.inf
         self._returning = False
         self._stage = "stop"
         self.active_changed.emit(True)
@@ -175,7 +172,7 @@ class AutofocusController(QObject):
             if self._board.run != 1:
                 self._send("run", "RUN", 1)
             else:
-                self._move_to(self._positions[0])
+                self._advance_search()
 
     def _on_command_completed(self, command: str, ok: bool, message: str) -> None:
         expected = {"stop": "STOP", "home": "HOMEM", "run": "RUN", "moving": "SETM", "finish": "RUN"}
@@ -190,7 +187,7 @@ class AutofocusController(QObject):
         elif self._stage == "home":
             self._after_confirmation("wait_home")
         elif self._stage == "run":
-            self._move_to(self._positions[0])
+            self._advance_search()
         elif self._stage == "moving":
             self._acknowledged = True
             self._check_target()
@@ -239,18 +236,20 @@ class AutofocusController(QObject):
         if self._frames < _FRAMES_PER_POINT:
             return
         self._timeout.stop()
-        if len(self._scores) >= 2:
-            result = median(self._scores)
+        result = median(self._scores) if len(self._scores) >= 2 else None
+        if result is not None:
             self.log_message.emit("INFO", f"Автофокус: матрица {self._current}, резкость {result:.4g}")
-            if result > self._best_score:
-                self._best_score = result
-                self._best_position = self._current
+        self._search.record(self._current, result)
+        self._advance_search()
 
-        self._index += 1
-        if self._index < len(self._positions):
-            self._move_to(self._positions[self._index])
-        elif self._best_position is None:
-            self.abort("Автофокус прерван: в кадрах нет различимого спектра")
+    def _advance_search(self) -> None:
+        target = self._search.next_position()
+        if target is not None:
+            self._move_to(target)
+            return
+        self._best_position = self._search.best_position
+        if self._best_position is None:
+            self._finish("Автофокус: в заданном диапазоне не видно спектральной линии", stop_board=True)
         elif self._current == self._best_position:
             self._send("finish", "RUN", 0)
         else:
@@ -265,6 +264,7 @@ class AutofocusController(QObject):
         self._timeout.stop()
         self._settle.stop()
         self._stage = ""
+        self._search = None
         if stop_board and self._board.connection == "connected" and self._board.activity != "stopping":
             self._board.send("STOP")
         self.camera_status_changed.emit(message)

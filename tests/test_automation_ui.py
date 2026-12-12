@@ -54,6 +54,11 @@ class AutomationUITests(unittest.TestCase):
             self.assertFalse(window.calibration.active)
             self.assertEqual([call.args for call in send.call_args_list], [("STOP", None), ("STOP",)])
 
+    def test_auto_calibration_is_ready_with_default_prism_range(self):
+        window = self.window
+        self.assertEqual((window.calibration_from.text(), window.calibration_to.text()), ("155", "370"))
+        self.assertTrue(window.auto_calibrate.isEnabled())
+
     def test_spectrum_passes_nm_boundaries_and_frame_count(self):
         window = self.window
         wavelength = window._wavelength_calibration.frame_wavelengths_nm

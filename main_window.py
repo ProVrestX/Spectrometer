@@ -40,6 +40,7 @@ from spectrum_view import SpectrumView
 
 PHOTO_DIR = Path(__file__).resolve().parent / "photo"
 CALIBRATION_FILE = Path(__file__).resolve().parent / "spectral_pipeline" / "reference_calibration.json"
+DEFAULT_CALIBRATION_RANGE = (155, 370)
 SERIES_PHOTO_COUNT = 16
 SERIES_FRAME_TIMEOUT_MS = 5000
 ENABLE_PNG_COMPRESSION = True  # False — без сжатия (быстрее); True — уровень PNG_COMPRESSION
@@ -450,7 +451,7 @@ class MainWindow(QMainWindow):
         self.focus_to.setText(str(MATRIX_MAX))
         self.focus_step.setText(str(FOCUS_DEFAULT_STEP))
         focus_form.addRow("От / до, шаги", _hbox((self.focus_from, 1), (self.focus_to, 1)))
-        focus_form.addRow("Шаг, шаги матрицы", self.focus_step)
+        focus_form.addRow("Начальный шаг, шаги матрицы", self.focus_step)
         self.autofocus = QPushButton("Автофокус")
         focus_form.addRow(self.autofocus)
 
@@ -458,6 +459,8 @@ class MainWindow(QMainWindow):
         calibration_form = QFormLayout(calibration_box)
         self.calibration_from = _number_input(-MAX_MOVE_DELTA, MAX_MOVE_DELTA, "Начало", "Начальная позиция калибровки")
         self.calibration_to = _number_input(-MAX_MOVE_DELTA, MAX_MOVE_DELTA, "Конец", "Конечная позиция калибровки")
+        self.calibration_from.setText(str(DEFAULT_CALIBRATION_RANGE[0]))
+        self.calibration_to.setText(str(DEFAULT_CALIBRATION_RANGE[1]))
         self.calibration_step = _number_input(1, MAX_MOVE_DELTA, "", "Шаг калибровки по энкодеру")
         self.calibration_step.setText("7")
         calibration_form.addRow("От / до, тики", _hbox((self.calibration_from, 1), (self.calibration_to, 1)))
