@@ -155,6 +155,49 @@ class ScanTests(unittest.TestCase):
         manifest = json.loads((folder / "positions.json").read_text(encoding="utf-8"))
         self.assertEqual(len(manifest["positions"]), 1)
 
+    def test_adaptive_measurement_waits_then_records_confirmed_exposure_at_each_stop(self):
+        ready = []
+
+        def prepare(callback):
+            ready.append(callback)
+            return True
+
+        self.camera.prepare_spectral_exposure = prepare
+        self.start_scan(12, 22, 10, frames_per_position=2, measurement=True, adaptive_exposure=True)
+        for target, exposure in ((12, 7.8125), (22, 31.25)):
+            self.reach(target, target)
+            self.assertEqual(self.scan._stage, "exposure")
+            for _ in range(5):
+                self.camera.frame((255, 255, 255))
+            self.assertIsNone(self.scan._write_task)
+            self.camera.exposure_ms = exposure
+            ready.pop()()
+            self.camera.frame((0, 0, 0))
+            self.camera.frame((1, 42, 255))
+            self.camera.frame((2, 43, 255))
+            self.flush_write()
+        self.port.feed("Run: 0")
+
+        folder, = self.root.iterdir()
+        manifest = json.loads((folder / "positions.json").read_text(encoding="utf-8"))
+        self.assertEqual([row["exposure_ms"] for row in manifest["positions"]], [7.8125, 31.25])
+
+    def test_cancel_during_metering_releases_the_camera_request(self):
+        pending = []
+
+        def prepare(callback):
+            pending.append(callback)
+            return True
+
+        self.camera.prepare_spectral_exposure = prepare
+        self.camera.cancel_spectral_exposure = pending.clear
+        self.start_scan(12, 22, 10, measurement=True, adaptive_exposure=True)
+        self.reach(12, 12)
+        self.assertEqual(len(pending), 1)
+        self.scan.cancel()
+        self.assertEqual(pending, [])
+        self.assertFalse(self.scan.active)
+
 
 if __name__ == "__main__":
     unittest.main()

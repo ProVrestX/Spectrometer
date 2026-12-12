@@ -29,11 +29,15 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
             raise ValueError("The scan has no coverage inside the chosen calibration range")
         # Decode and stitch one actual position at a time; large scans need not be held in memory.
         frames = describe_scan(relevant, read, profiles=False)
-        q, signal, image, covered = stitch(scan.stem, frames, calibration, samples, bounds=(lower, upper))
+        q, signal, image, covered, camera_levels = stitch(
+            scan.stem, frames, calibration, samples, bounds=(lower, upper), keep_camera_levels=True,
+        )
     valid = covered.any(axis=0)
     counts = covered.sum(axis=0)
     rgb = signal.sum(axis=0) / np.maximum(counts[:, None], 1)
+    camera_rgb = camera_levels.sum(axis=0) / np.maximum(counts[:, None], 1)
     rgb[~valid] = np.nan
+    camera_rgb[~valid] = np.nan
     nm = wavelength(q, calibration, extrapolate=extrapolate)
     if not (np.all(np.diff(nm) > 0) or np.all(np.diff(nm) < 0)):
         raise ValueError("The wavelength calibration must be monotonic over the scan")
@@ -48,6 +52,7 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
     centers = np.interp(peak_positions, np.arange(samples), q)
     return {
         "position": q, "wavelength_nm": nm, "rgb_signal": rgb, "covered": valid, "image": image,
+        "camera_rgb": camera_rgb,
         "frame_positions": list(relevant), "peak_positions": centers,
         "peak_wavelengths_nm": wavelength(centers, calibration, extrapolate=extrapolate),
         "extrapolated": (q < calibration["q_min"]) | (q > calibration["q_max"]),
@@ -57,13 +62,14 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
 def write_spectrum_csv(path, spectrum):
     with Path(path).open("w", encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
-        writer.writerow(["position", "wavelength_nm", "r_dn", "g_dn", "b_dn", "covered", "extrapolated"])
-        for q, nm, rgb, covered, extrapolated in zip(
+        writer.writerow(["position", "wavelength_nm", "r_dn", "g_dn", "b_dn", "covered", "extrapolated",
+                         "r_camera_dn", "g_camera_dn", "b_camera_dn"])
+        for q, nm, rgb, covered, extrapolated, camera_rgb in zip(
             spectrum["position"], spectrum["wavelength_nm"], spectrum["rgb_signal"],
-            spectrum["covered"], spectrum["extrapolated"],
+            spectrum["covered"], spectrum["extrapolated"], spectrum["camera_rgb"],
         ):
             writer.writerow([f"{q:.6f}", f"{nm:.6f}", *[f"{v:.5f}" if covered else "" for v in rgb],
-                             int(covered), int(extrapolated)])
+                             int(covered), int(extrapolated), *[f"{v:.5f}" if covered else "" for v in camera_rgb]])
 
 
 def draw_spectrum(path, spectrum, title="Спектр"):

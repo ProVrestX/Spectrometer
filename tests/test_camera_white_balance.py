@@ -91,6 +91,24 @@ class CameraWhiteBalanceTest(unittest.TestCase):
 
 
 class V4L2WhiteBalanceTest(unittest.TestCase):
+    def test_manual_exposure_switches_mode_and_uses_reported_time(self):
+        mode = camera_settings._V4L2_CID_EXPOSURE_AUTO
+        absolute = camera_settings._V4L2_CID_EXPOSURE_ABSOLUTE
+        read = camera_settings._VIDIOC_G_CTRL
+        write = camera_settings._VIDIOC_S_CTRL
+
+        def fake_driver(request, control, value=0):
+            return {(read, mode): 1, (read, absolute): 195}.get((request, control), value)
+
+        with patch("camera_settings._v4l2_controls") as controls:
+            driver = controls.return_value.__enter__.return_value
+            driver.side_effect = fake_driver
+            self.assertEqual(camera_settings.set_v4l2_exposure(b"/dev/video7", 20.0), 19.5)
+            self.assertEqual(
+                [entry.args for entry in driver.call_args_list if entry.args[0] == write],
+                [(write, mode, 1), (write, absolute, 200)],
+            )
+
     def test_disables_auto_before_setting_temperature_and_reads_back_both(self):
         auto = camera_settings._V4L2_CID_AUTO_WHITE_BALANCE
         kelvin = camera_settings._V4L2_CID_WHITE_BALANCE_TEMPERATURE

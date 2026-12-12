@@ -11,6 +11,7 @@ from PySide6.QtSerialPort import QSerialPortInfo
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -574,6 +575,17 @@ class MainWindow(QMainWindow):
         self.cameras.setMinimumContentsLength(12)
         self.cameras.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         layout.addWidget(self.cameras)
+        self.camera_exposure = QDoubleSpinBox()
+        self.camera_exposure.setRange(0, 1000)
+        self.camera_exposure.setDecimals(1)
+        self.camera_exposure.setSuffix(" мс")
+        self.camera_exposure.setSpecialValueText("Управляет камера")
+        self.camera_exposure.setKeyboardTracking(False)
+        exposure = QFormLayout()
+        exposure.addRow("Выдержка", self.camera_exposure)
+        layout.addLayout(exposure)
+        self.adaptive_exposure = QCheckBox("Выдержка по яркости полосы")
+        layout.addWidget(self.adaptive_exposure)
 
         self.photo = PhotoView()
         self.photo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -600,6 +612,9 @@ class MainWindow(QMainWindow):
         self.white_balance_status = QLabel()
         self.white_balance_status.setWordWrap(True)
         layout.addWidget(self.white_balance_status)
+        self.exposure_status = QLabel()
+        self.exposure_status.setWordWrap(True)
+        layout.addWidget(self.exposure_status)
         return group
 
     @staticmethod
@@ -671,6 +686,10 @@ class MainWindow(QMainWindow):
         self.camera.video_frame_received.connect(self._show_video_frame)
         self.camera.error_occurred.connect(self._camera_error)
         self.camera.white_balance_status_changed.connect(self.white_balance_status.setText)
+        self.camera.exposure_status_changed.connect(self.exposure_status.setText)
+        self.camera_exposure.valueChanged.connect(self.camera.set_exposure_ms)
+        self.adaptive_exposure.toggled.connect(self.camera.set_spectral_exposure_enabled)
+        self.adaptive_exposure.toggled.connect(self._update_camera_controls)
 
     # --- Управление платой ---
 
@@ -923,8 +942,11 @@ class MainWindow(QMainWindow):
 
     def _update_camera_controls(self):
         busy = self._active_operation() is not None or self._series_dir is not None
+        self.camera.pause_spectral_exposure(busy or self._capturing)
         self.cameras.setEnabled(self._has_cameras and not busy)
         can_use = self._camera_ready and not self._capturing and not busy
+        self.adaptive_exposure.setEnabled(can_use)
+        self.camera_exposure.setEnabled(can_use and not self.adaptive_exposure.isChecked())
         self.take_photo.setEnabled(can_use)
         self.toggle_video.setEnabled((self._video_active or can_use) and not busy)
         self.toggle_video.setText("Выключить видео" if self._video_active else "Включить видео")
@@ -1182,6 +1204,8 @@ class MainWindow(QMainWindow):
             if not self.camera.set_video_enabled(True):
                 return
             self._video_active = True
+        if self.adaptive_exposure.isChecked():
+            kwargs["adaptive_exposure"] = True
         if not operation.start(*args, **kwargs):
             if not self._operation_restore_video:
                 self._stop_video(restore_photo=True)

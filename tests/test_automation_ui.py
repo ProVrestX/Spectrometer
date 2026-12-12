@@ -83,6 +83,19 @@ class AutomationUITests(unittest.TestCase):
             window.autofocus.click()
             start.assert_called_once_with(1500, 3000, 125)
 
+    def test_adaptive_exposure_checkbox_enables_metering_for_autofocus(self):
+        window = self.window
+        window.focus_from.setText("100")
+        window.focus_to.setText("300")
+        window.focus_step.setText("100")
+        window.adaptive_exposure.setChecked(True)
+        self.assertFalse(window.camera_exposure.isEnabled())
+        with patch.object(window.camera, "set_video_enabled", return_value=True), patch.object(
+            window.focus, "start", return_value=False
+        ) as start:
+            window.autofocus.click()
+            start.assert_called_once_with(100, 300, 100, adaptive_exposure=True)
+
     def test_auto_calibration_ignores_standalone_focus_fields(self):
         window = self.window
         window.calibration_from.setText("170")

@@ -2,8 +2,10 @@
 
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from math import isfinite
+from statistics import median
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
@@ -18,13 +20,17 @@ from PySide6.QtMultimedia import (
     QVideoSink,
 )
 
-from camera_settings import WHITE_BALANCE_TEMPERATURE, lock_v4l2_white_balance
+from camera_settings import WHITE_BALANCE_TEMPERATURE, lock_v4l2_white_balance, set_v4l2_exposure
+from spectral_exposure import MAX_EXPOSURE_MS, MIN_EXPOSURE_MS, START_EXPOSURE_MS, next_exposure_ms, stripe_level
 
 
 CAPTURE_TIMEOUT_MS = 8_000
 VIDEO_FPS = 30
 VIDEO_FRAME_INTERVAL_S = 1.0 / VIDEO_FPS
 PREFERRED_PIXEL_FORMAT = QVideoFrameFormat.PixelFormat.Format_YUYV
+EXPOSURE_SAMPLE_COUNT = 3
+EXPOSURE_SETTLE_FRAMES = 2
+EXPOSURE_MAX_CHANGES = 5
 
 
 # --- Выбор формата и устройства ---
@@ -53,6 +59,7 @@ class CameraController(QObject):
     video_frame_received = Signal(QImage)
     error_occurred = Signal(str)
     white_balance_status_changed = Signal(str)
+    exposure_status_changed = Signal(str)
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
@@ -69,6 +76,16 @@ class CameraController(QObject):
         self._ready = False
         self._video_enabled = False
         self._last_frame_time = 0.0
+        self._exposure_ms: float | None = None
+        self._actual_exposure_ms: float | None = None
+        self._spectral_exposure_enabled = False
+        self._spectral_exposure_paused = False
+        self._spectral_exposure_failed = False
+        self._exposure_ready: Callable[[], None] | None = None
+        self._exposure_levels: list[float] = []
+        self._exposure_skip_frames = 0
+        self._exposure_changes = 0
+        self._exposure_unchanged_level: float | None = None
         self._capture_timer = QTimer(self)
         self._capture_timer.setSingleShot(True)
         self._capture_timer.timeout.connect(self._on_capture_timeout)
@@ -141,6 +158,7 @@ class CameraController(QObject):
     def set_video_enabled(self, enabled: bool) -> bool:
         if not enabled:
             self._video_enabled = False
+            self.cancel_spectral_exposure()
             self._session.setVideoSink(None)
             return False
         if self._camera is None or not self._camera.isActive():
@@ -183,6 +201,152 @@ class CameraController(QObject):
             status = f"Баланс белого зафиксирован · {actual} К"
         self.white_balance_status_changed.emit(status)
 
+    def set_exposure_ms(self, milliseconds: float) -> None:
+        self._exposure_ms = milliseconds
+        self._apply_exposure()
+
+    def _apply_exposure(self) -> None:
+        if (
+            self._exposure_ms is not None and not self._spectral_exposure_enabled
+            and self._camera is not None and self._camera.isActive()
+        ):
+            self._apply_exposure_ms(self._exposure_ms)
+
+    def _apply_exposure_ms(self, milliseconds: float, *, by_stripe: bool = False) -> bool:
+        try:
+            actual = self._set_hardware_exposure(milliseconds)
+        except (OSError, ValueError) as error:
+            self._actual_exposure_ms = None
+            self.exposure_status_changed.emit(f"Выдержку не удалось установить. {error}")
+            return False
+        self._actual_exposure_ms = actual
+        if actual is None:
+            status = "Автоматическая выдержка камеры"
+        else:
+            label = "Выдержка по полосе" if by_stripe else "Выдержка камеры"
+            status = f"{label} · {actual:g} мс"
+        self.exposure_status_changed.emit(status)
+        return True
+
+    def _set_hardware_exposure(self, milliseconds: float) -> float | None:
+        camera = self._camera
+        if camera is None or not camera.isActive():
+            raise OSError("камера не готова")
+        if sys.platform == "linux" and self._device_id and self._device_id.startswith(b"/dev/video"):
+            return set_v4l2_exposure(self._device_id, milliseconds)
+
+        manual = QCamera.ExposureMode.ExposureManual
+        has_manual = (
+            camera.isExposureModeSupported(manual) and camera.supportedFeatures() & QCamera.Feature.ManualExposureTime
+        )
+        if not has_manual and sys.platform == "win32" and self._device_id:
+            from camera_white_balance_windows import set_windows_exposure
+
+            return set_windows_exposure(self._device_id, milliseconds)
+
+        mode = manual if milliseconds > 0 else QCamera.ExposureMode.ExposureAuto
+        if not camera.isExposureModeSupported(mode) or (milliseconds > 0 and not has_manual):
+            raise OSError("драйвер камеры не поддерживает выбранный режим")
+        camera.setExposureMode(mode)
+        if milliseconds > 0:
+            camera.setManualExposureTime(milliseconds / 1000)
+        if camera.exposureMode() != mode:
+            raise OSError("камера не подтвердила режим выдержки")
+        if milliseconds == 0:
+            return None
+        actual = camera.exposureTime() * 1000
+        if not isfinite(actual) or actual <= 0:
+            raise OSError("камера не подтвердила время выдержки")
+        return actual
+
+    @property
+    def exposure_ms(self) -> float | None:
+        return self._actual_exposure_ms
+
+    def set_spectral_exposure_enabled(self, enabled: bool) -> None:
+        if self._spectral_exposure_enabled == enabled:
+            return
+        self._spectral_exposure_enabled = enabled
+        self._spectral_exposure_failed = False
+        self._exposure_unchanged_level = None
+        self.cancel_spectral_exposure()
+        if enabled:
+            if self._actual_exposure_ms is not None and not MIN_EXPOSURE_MS <= self._actual_exposure_ms <= MAX_EXPOSURE_MS:
+                self._actual_exposure_ms = None
+            self.exposure_status_changed.emit("Подбор выдержки по полосе на видеопотоке")
+        elif self._camera is not None and self._camera.isActive():
+            self._apply_exposure_ms(self._exposure_ms or 0.0)
+
+    def pause_spectral_exposure(self, paused: bool) -> None:
+        if self._spectral_exposure_paused != paused:
+            self._spectral_exposure_paused = paused
+            self._exposure_levels.clear()
+
+    def prepare_spectral_exposure(self, ready: Callable[[], None]) -> bool:
+        """Meter a settled position before allowing the caller to use more frames."""
+        if not self._spectral_exposure_enabled or self._spectral_exposure_failed or not self._video_enabled:
+            return False
+        self._exposure_ready = ready
+        self._exposure_changes = 0
+        self._exposure_levels.clear()
+        self._exposure_skip_frames = max(1, self._exposure_skip_frames)
+        self._exposure_unchanged_level = None
+        return True
+
+    def cancel_spectral_exposure(self) -> None:
+        self._exposure_ready = None
+        self._exposure_levels.clear()
+
+    def _exposure_settled(self) -> None:
+        ready = self._exposure_ready
+        self.cancel_spectral_exposure()
+        if ready is not None:
+            ready()
+
+    def _meter_spectral_exposure(self, image: QImage) -> None:
+        if not self._spectral_exposure_enabled or (
+            self._spectral_exposure_paused and self._exposure_ready is None
+        ):
+            return
+        if self._exposure_skip_frames:
+            self._exposure_skip_frames -= 1
+            return
+        if self._spectral_exposure_failed:
+            self._exposure_settled()
+            return
+
+        level = stripe_level(image)
+        if level is None:
+            return
+        self._exposure_levels.append(level)
+        if len(self._exposure_levels) < EXPOSURE_SAMPLE_COUNT:
+            return
+        level = median(self._exposure_levels)
+        self._exposure_levels.clear()
+        current = self._actual_exposure_ms
+        if current is None:
+            target = START_EXPOSURE_MS
+        else:
+            target = next_exposure_ms(current, level)
+        unchanged = self._exposure_unchanged_level
+        if target is None or (unchanged is not None and abs(level - unchanged) < 8) or (
+            self._exposure_ready is not None and self._exposure_changes >= EXPOSURE_MAX_CHANGES
+        ):
+            self._exposure_settled()
+            return
+
+        if not self._apply_exposure_ms(target, by_stripe=True):
+            self._spectral_exposure_failed = True
+        elif self._actual_exposure_ms == current:
+            # Some drivers round to discrete shutter steps.
+            self._exposure_unchanged_level = level
+            self._exposure_settled()
+            return
+        else:
+            self._exposure_unchanged_level = None
+        self._exposure_changes += 1
+        self._exposure_skip_frames = EXPOSURE_SETTLE_FRAMES
+
     def close(self) -> None:
         camera, image_capture = self._camera, self._image_capture
         self._camera = None
@@ -193,6 +357,11 @@ class CameraController(QObject):
         self._request_id = None
         self._video_enabled = False
         self._last_frame_time = 0.0
+        self._actual_exposure_ms = None
+        self._spectral_exposure_failed = False
+        self._exposure_skip_frames = 0
+        self._exposure_unchanged_level = None
+        self.cancel_spectral_exposure()
         self._session.setVideoSink(None)
         if camera is not None:
             camera.stop()
@@ -202,6 +371,7 @@ class CameraController(QObject):
         if image_capture is not None:
             image_capture.deleteLater()
         self.white_balance_status_changed.emit("")
+        self.exposure_status_changed.emit("")
         self._update_ready()
 
     # --- Обработка событий Qt Multimedia ---
@@ -235,8 +405,15 @@ class CameraController(QObject):
             return
         if active:
             self.lock_white_balance()
+            self._apply_exposure()
         else:
             self.white_balance_status_changed.emit("")
+            self.exposure_status_changed.emit("")
+            self._actual_exposure_ms = None
+            self._spectral_exposure_failed = False
+            self._exposure_skip_frames = 0
+            self._exposure_unchanged_level = None
+            self.cancel_spectral_exposure()
             if self._video_enabled:
                 self._video_enabled = False
                 self._session.setVideoSink(None)
@@ -257,6 +434,8 @@ class CameraController(QObject):
             return
         self._last_frame_time = now
         self.video_frame_received.emit(image)
+        if self._video_enabled:
+            self._meter_spectral_exposure(image)
 
     def _update_ready(self) -> None:
         ready = (

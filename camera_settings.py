@@ -6,6 +6,7 @@ import argparse
 from array import array
 import ctypes
 import ctypes.util
+import errno
 import os
 import sys
 from collections.abc import Iterator, Sequence
@@ -26,7 +27,7 @@ POWER_LINE_FREQUENCY = 1          # 0=выкл, 1=50 Гц, 2=60 Гц
 
 # Этап 2: выдержка, фиксированный ББ и минимум постобработки
 EXPOSURE_ABS = 5                # 5..2500 (~0.1 мс/ед.; 500 ≈ 50 мс)
-WHITE_BALANCE_TEMPERATURE = 4000  # 2800..6500 К
+WHITE_BALANCE_TEMPERATURE = 6000  # 2800..6500 К
 GAIN = 1                          # 1..100 (1 — минимальный шум при стекинге)
 BRIGHTNESS = 128                  # 1..255
 CONTRAST = 128                    # 1..255
@@ -106,12 +107,14 @@ CONTROL_NAMES: tuple[str, ...] = tuple(_CONTROL_TYPES)
 
 _V4L2_CID_AUTO_WHITE_BALANCE = 0x0098090C
 _V4L2_CID_WHITE_BALANCE_TEMPERATURE = 0x0098091A
+_V4L2_CID_EXPOSURE_AUTO = 0x009A0901
+_V4L2_CID_EXPOSURE_ABSOLUTE = 0x009A0902
 _VIDIOC_G_CTRL = 0xC008561B
 _VIDIOC_S_CTRL = 0xC008561C
 
 
-def lock_v4l2_white_balance(device_id: bytes, temperature: int) -> int:
-    """Set and verify white balance while the selected V4L2 camera streams."""
+@contextmanager
+def _v4l2_controls(device_id: bytes):
     import fcntl
 
     fd = os.open(device_id, os.O_RDWR | os.O_NONBLOCK)
@@ -121,6 +124,14 @@ def lock_v4l2_white_balance(device_id: bytes, temperature: int) -> int:
             fcntl.ioctl(fd, request, data, True)
             return data[1]
 
+        yield control
+    finally:
+        os.close(fd)
+
+
+def lock_v4l2_white_balance(device_id: bytes, temperature: int) -> int:
+    """Set and verify white balance while the selected V4L2 camera streams."""
+    with _v4l2_controls(device_id) as control:
         auto = _V4L2_CID_AUTO_WHITE_BALANCE
         kelvin = _V4L2_CID_WHITE_BALANCE_TEMPERATURE
         if control(_VIDIOC_G_CTRL, auto) != 0:
@@ -133,8 +144,32 @@ def lock_v4l2_white_balance(device_id: bytes, temperature: int) -> int:
         if control(_VIDIOC_G_CTRL, auto) != 0 or actual <= 0:
             raise OSError("камера не подтвердила ручной режим и температуру")
         return actual
-    finally:
-        os.close(fd)
+
+
+def set_v4l2_exposure(device_id: bytes, milliseconds: float) -> float | None:
+    """Apply exposure through the driver and read back the active setting."""
+    with _v4l2_controls(device_id) as control:
+        mode = _V4L2_CID_EXPOSURE_AUTO
+        if milliseconds == 0:
+            if control(_VIDIOC_G_CTRL, mode) not in (0, 3):
+                try:
+                    control(_VIDIOC_S_CTRL, mode, 3)  # Aperture priority sets exposure time automatically.
+                except OSError as error:
+                    if error.errno != errno.EINVAL:
+                        raise
+                    control(_VIDIOC_S_CTRL, mode, 0)
+            if control(_VIDIOC_G_CTRL, mode) not in (0, 3):
+                raise OSError("камера не подтвердила автоматическую выдержку")
+            return None
+
+        control(_VIDIOC_S_CTRL, mode, 1)
+        if control(_VIDIOC_G_CTRL, mode) != 1:
+            raise OSError("камера не подтвердила ручную выдержку")
+        control(_VIDIOC_S_CTRL, _V4L2_CID_EXPOSURE_ABSOLUTE, round(milliseconds * 10))
+        actual = control(_VIDIOC_G_CTRL, _V4L2_CID_EXPOSURE_ABSOLUTE)
+        if actual <= 0 or control(_VIDIOC_G_CTRL, mode) != 1:
+            raise OSError("камера не подтвердила заданную выдержку")
+        return actual / 10
 
 
 @dataclass(frozen=True)

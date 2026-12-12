@@ -10,6 +10,7 @@ from PySide6.QtGui import QImage
 from board_serial import BoardSerial
 from camera import CameraController
 from focus_search import FocusSearch
+from spectral_exposure import EXPOSURE_TIMEOUT_MS
 
 
 MATRIX_MIN = 0
@@ -53,6 +54,7 @@ class AutofocusController(QObject):
     def __init__(self, board: BoardSerial, camera: CameraController, parent: QObject | None = None):
         super().__init__(parent)
         self._board = board
+        self._camera = camera
         self._stage = ""
         self._search: FocusSearch | None = None
         self._target = 0
@@ -63,6 +65,7 @@ class AutofocusController(QObject):
         self._acknowledged = False
         self._reached = False
         self._returning = False
+        self._prepare_exposure = False
 
         self._timeout = QTimer(self)
         self._timeout.setSingleShot(True)
@@ -95,6 +98,8 @@ class AutofocusController(QObject):
             return f"Автофокус: оценка резкости в позиции {self._target}"
         if self._stage in {"run", "finish"}:
             return "Автофокус: настройка привода…"
+        if self._stage == "exposure":
+            return "Автофокус: подбор выдержки по полосе…"
         return ""
 
     def can_start(self, *, camera_ready: bool, capturing: bool) -> bool:
@@ -104,7 +109,7 @@ class AutofocusController(QObject):
             and camera_ready and not capturing and not self.active
         )
 
-    def start(self, minimum: int, maximum: int, step: int) -> bool:
+    def start(self, minimum: int, maximum: int, step: int, *, adaptive_exposure: bool = False) -> bool:
         if self.active or self._board.connection != "connected" or self._board.activity != "idle":
             return False
         if not (MATRIX_MIN <= minimum < maximum <= MATRIX_MAX and step >= 1):
@@ -115,6 +120,7 @@ class AutofocusController(QObject):
         self._current = 0
         self._best_position = None
         self._returning = False
+        self._prepare_exposure = adaptive_exposure
         self._stage = "stop"
         self.active_changed.emit(True)
         self.camera_status_changed.emit("Автофокус: ожидание первой точки")
@@ -220,11 +226,22 @@ class AutofocusController(QObject):
             self._settle.start(_SETTLE_MS)
 
     def _begin_capture(self) -> None:
-        if self._stage == "settling":
-            self._frames = 0
-            self._scores = []
-            self._stage = "capturing"
-            self._timeout.start(_FRAME_TIMEOUT_MS)
+        if self._stage != "settling":
+            return
+        if self._prepare_exposure:
+            self._prepare_exposure = False
+            if self._camera.prepare_spectral_exposure(self._start_capture):
+                self._stage = "exposure"
+                self.board_status_changed.emit(self.board_status)
+                self._timeout.start(EXPOSURE_TIMEOUT_MS)
+                return
+        self._start_capture()
+
+    def _start_capture(self) -> None:
+        self._frames = 0
+        self._scores = []
+        self._stage = "capturing"
+        self._timeout.start(_FRAME_TIMEOUT_MS)
 
     def _on_frame(self, image: QImage) -> None:
         if self._stage != "capturing" or image.isNull():
@@ -257,12 +274,17 @@ class AutofocusController(QObject):
             self._move_to(self._best_position)
 
     def _on_timeout(self) -> None:
-        reason = "камера не передала кадры" if self._stage == "capturing" else "плата не завершила операцию"
+        reason = {
+            "capturing": "камера не передала кадры",
+            "exposure": "камера не завершила подбор выдержки",
+        }.get(self._stage, "плата не завершила операцию")
         self.abort(f"Автофокус прерван: {reason}")
 
     def _finish(self, message: str, *, level: str = "INFO", stop_board: bool = False) -> None:
         self._timeout.stop()
         self._settle.stop()
+        if self._stage == "exposure":
+            self._camera.cancel_spectral_exposure()
         self._stage = ""
         self._search = None
         if stop_board and self._board.connection == "connected" and self._board.activity != "stopping":

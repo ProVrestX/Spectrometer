@@ -18,6 +18,7 @@ from board_protocol import MAX_MOVE_DELTA
 from board_serial import BoardSerial
 from camera import CameraController
 from focus_search import FocusSearch
+from spectral_exposure import EXPOSURE_TIMEOUT_MS
 from sum_photos import _write_png_rgb16
 
 
@@ -140,6 +141,7 @@ class CalibrationController(QObject):
     def __init__(self, board: BoardSerial, camera: CameraController, parent: QObject | None = None):
         super().__init__(parent)
         self._board = board
+        self._camera = camera
         self._active = False
         self._stage = ""
         self._expected = ""
@@ -153,6 +155,8 @@ class CalibrationController(QObject):
         self._frame_count = 0
         self._discard_frame = False
         self._actual_position = 0
+        self._adaptive_exposure = False
+        self._position_exposure_ms: float | None = None
         self._focus_target: Callable[[int], int] | None = None
         self._autofocus = False
         self._line_focus = AUTO_FOCUS_START
@@ -203,6 +207,8 @@ class CalibrationController(QObject):
             detail = "поиск нуля матрицы"
         elif self._stage in {"moving_matrix", "settling_matrix"}:
             detail = f"установка фокуса, матрица → {self._matrix_target} шагов"
+        elif self._stage == "exposure":
+            detail = f"подбор выдержки при {self._actual_position} тиках"
         elif self._stage == "detect_line":
             detail = f"поиск линии при {self._actual_position} тиках и {self._line_focus} шагах матрицы"
         elif self._stage == "focus_frames":
@@ -235,6 +241,7 @@ class CalibrationController(QObject):
         focus_target: Callable[[int], int] | None = None,
         autofocus: bool = False,
         focus_start: int = AUTO_FOCUS_START,
+        adaptive_exposure: bool = False,
     ) -> bool:
         if self._active or self._board.connection != "connected" or self._board.activity != "idle":
             return False
@@ -268,6 +275,7 @@ class CalibrationController(QObject):
         self._accumulator = None
         self._frame_count = 0
         self._focus_target = focus_target
+        self._adaptive_exposure = adaptive_exposure
         self._autofocus = autofocus
         self._line_focus = focus_start if autofocus else AUTO_FOCUS_START
         self._visible_count = 0
@@ -430,10 +438,10 @@ class CalibrationController(QObject):
         self._actual_position = actual
         if self._autofocus:
             self._reference_image = None
-            self._start_focus_frames("detect_line")
+            self._prepare_exposure(lambda: self._start_focus_frames("detect_line"))
             return
         if self._focus_target is None:
-            self._start_frames()
+            self._prepare_exposure(self._start_frames)
             return
         try:
             target = _focus_position(self._focus_target, actual)
@@ -486,9 +494,26 @@ class CalibrationController(QObject):
             self._next_position()
             return
         if self._matrix_action == "capture":
-            self._start_frames()
+            self._prepare_exposure(self._start_frames)
             return
         self._start_focus_frames("focus_frames")
+
+    def _prepare_exposure(self, capture: Callable[[], None]) -> None:
+        self._position_exposure_ms = None
+        if not self._adaptive_exposure:
+            capture()
+            return
+
+        def ready() -> None:
+            self._position_exposure_ms = self._camera.exposure_ms
+            capture()
+
+        if self._camera.prepare_spectral_exposure(ready):
+            self._stage = "exposure"
+            self.board_status_changed.emit(self.board_status)
+            self._timer.start(EXPOSURE_TIMEOUT_MS)
+        else:
+            ready()
 
     def _start_focus_frames(self, stage: str) -> None:
         self._stage = stage
@@ -603,6 +628,8 @@ class CalibrationController(QObject):
             record["matrix_steps"] = None
         elif self._focus_target is not None:
             record["matrix_steps"] = self._matrix_position
+        if self._adaptive_exposure:
+            record["exposure_ms"] = self._position_exposure_ms if image is not None else None
         self._write(record, image)
 
     def _write(self, record: dict, image: QImage | np.ndarray | None, *, update_focus: bool = False) -> None:
@@ -678,6 +705,7 @@ class CalibrationController(QObject):
                 "moving": "призма не подтвердила достижение позиции",
                 "moving_matrix": "матрица не подтвердила достижение фокуса",
                 "detect_line": "камера не передала свежие кадры для поиска линии",
+                "exposure": "камера не завершила подбор выдержки",
                 "focus_frames": "камера не передала свежие кадры для автофокуса",
                 "frames": "камера не передала свежий кадр",
             }.get(self._stage, "плата не подтвердила состояние")
@@ -689,6 +717,8 @@ class CalibrationController(QObject):
 
     def _finish(self, message: str, *, level: str = "INFO", stop_board: bool = False) -> None:
         self._timer.stop()
+        if self._stage == "exposure":
+            self._camera.cancel_spectral_exposure()
         self._active = False
         self._stage = self._expected = ""
         self._accumulator = None

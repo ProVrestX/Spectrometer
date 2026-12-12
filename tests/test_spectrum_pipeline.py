@@ -98,6 +98,9 @@ class SpectrumPipelineTests(unittest.TestCase):
             with ready[0].with_suffix(".csv").open(encoding="utf-8", newline="") as table:
                 data = list(csv.DictReader(table))
             self.assertTrue(any(row["covered"] == "1" for row in data))
+            covered = [row for row in data if row["covered"] == "1"]
+            self.assertAlmostEqual(min(float(row["b_camera_dn"]) for row in covered), 101 / 257, places=5)
+            self.assertTrue(all(float(row["b_dn"]) == 0 for row in covered))
             self.assertAlmostEqual(float(data[0]["position"]), 216 + 2559 / 124.53063139313021, places=4)
             self.assertAlmostEqual(float(data[-1]["position"]), 203, places=4)
             window.close()

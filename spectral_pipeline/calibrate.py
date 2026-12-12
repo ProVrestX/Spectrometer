@@ -511,7 +511,7 @@ def _estimate_frame_offsets(positions, frames_rgb, scale, tilt):
     return np.clip(np.linalg.solve(A, b), -1.5, 1.5)
 
 
-def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=False):
+def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=False, keep_camera_levels=False):
     items = sorted((float(p), strip) for p, (_, strip) in (frames.items() if isinstance(frames, dict) else frames))
     x_scale = (WIDTH - 1) / (model["width_px"] - 1)
     y_scale = (HEIGHT - 1) / (model["height_px"] - 1)
@@ -532,8 +532,9 @@ def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=F
         cleaned.append(np.maximum(smooth - baseline, 0.0))
     offsets = _estimate_frame_offsets(positions, cleaned, scale, tilt)
     merged = np.zeros((len(rows), span_px, 3), dtype=np.float64)
+    camera_levels = np.zeros_like(merged) if keep_camera_levels else None
     weights = np.zeros(merged.shape[:2], dtype=np.float64)
-    for (p, _), frame_rgb, offset in zip(items, cleaned, offsets):
+    for (p, source_rgb), frame_rgb, offset in zip(items, cleaned, offsets):
         p_aligned = p + float(offset)
         cols = np.flatnonzero((q >= p_aligned - 0.2) & (q <= p_aligned + reach + 0.2))
         if not cols.size:
@@ -549,10 +550,16 @@ def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=F
         alpha = (safe_x - ix)[..., None]
         color = (1 - alpha) * frame_rgb[rows[:, None], ix] + alpha * frame_rgb[rows[:, None], ix+1]
         merged[:, cols] += color * weight[..., None]
+        if camera_levels is not None:
+            color = (1 - alpha) * source_rgb[rows[:, None], ix] + alpha * source_rgb[rows[:, None], ix+1]
+            camera_levels[:, cols] += color * weight[..., None]
         weights[:, cols] += weight
-    result = merged / np.maximum(weights[..., None], 1e-10)
+    denominator = np.maximum(weights[..., None], 1e-10)
+    result = merged / denominator
+    if camera_levels is not None:
+        camera_levels /= denominator
     rgb = (255.0 * (np.clip(result, 0.0, 255.0) / 255.0) ** 0.65).clip(0, 255).astype(np.uint8)
-    return q, result, Image.fromarray(rgb), weights > 0
+    return q, result, Image.fromarray(rgb), weights > 0, camera_levels
 
 
 def panorama_centers(q, strip, model=None):
@@ -597,7 +604,7 @@ def panorama_centers(q, strip, model=None):
 
 def draw_panorama(series, frames, output, model):
     left, span = 125, 3550
-    q, strip, image, _ = stitch(series, frames, model, span, calibration_preview=True)
+    q, strip, image, _, _ = stitch(series, frames, model, span, calibration_preview=True)
     centers = panorama_centers(q, strip, model)
 
     def x_at(position):
