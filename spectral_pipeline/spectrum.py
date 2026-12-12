@@ -5,12 +5,61 @@ import csv
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.signal import find_peaks
 
 from .calibrate import describe_scan, stitch, subpixel_peak, load_calibration, wavelength
 from .frames import scan_metadata, scan_sources
 
 DEFAULT_PROMINENCE = 18.0
+
+
+def _valley_ratio(s_rgb, a, b, chan_thresh) -> float:
+    """Smallest valley-to-peak ratio across active channels and total intensity."""
+    ratios = []
+    tot = s_rgb.sum(axis=1)
+    h_tot = float(min(tot[a], tot[b]))
+    if h_tot > 0:
+        ratios.append(float(tot[a : b + 1].min()) / h_tot)
+    for c in range(3):
+        hc = float(min(s_rgb[a, c], s_rgb[b, c]))
+        if hc >= chan_thresh[c]:
+            ratios.append(float(s_rgb[a : b + 1, c].min()) / hc)
+    return min(ratios) if ratios else 1.0
+
+
+def _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh, max_valley_ratio=0.50) -> list[float]:
+    """Merge unresolved sub-peaks on wide lines into one centered position."""
+    if not len(raw_peaks):
+        return []
+    groups = [[int(raw_peaks[0])]]
+    for p in raw_peaks[1:]:
+        p = int(p)
+        if _valley_ratio(s_rgb, groups[-1][-1], p, chan_thresh) > max_valley_ratio:
+            groups[-1].append(p)
+        else:
+            groups.append([p])
+
+    intensity = s_rgb.sum(axis=1)
+    n = len(intensity)
+    centers: list[float] = []
+    for gi, grp in enumerate(groups):
+        if len(grp) == 1:
+            centers.append(subpixel_peak(score, grp[0]))
+            continue
+        bound_l = 0 if gi == 0 else int(groups[gi - 1][-1] + np.argmin(intensity[groups[gi - 1][-1] : grp[0] + 1]))
+        bound_r = n - 1 if gi == len(groups) - 1 else int(grp[-1] + np.argmin(intensity[grp[-1] : groups[gi + 1][0] + 1]))
+        half = 0.5 * float(intensity[grp[0] : grp[-1] + 1].max())
+        left = grp[0]
+        while left > bound_l and intensity[left] >= half:
+            left -= 1
+        right = grp[-1]
+        while right < bound_r and intensity[right] >= half:
+            right += 1
+        xs = np.arange(left, right + 1, dtype=np.float64)
+        w = np.maximum(intensity[left : right + 1] - half, 0.0)
+        centers.append(float(np.sum(xs * w) / np.sum(w)) if w.sum() > 0 else 0.5 * (left + right))
+    return centers
 
 
 def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMINENCE, extrapolate=False):
@@ -46,11 +95,26 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
     peak_positions = []
     changes = np.flatnonzero(np.diff(np.r_[False, valid, False]))
     # Detect lines on the un-averaged sum16 signal before normalizing to per-frame DN.
-    distance = max(1, round(0.15 * (samples - 1) / abs(nm[-1] - nm[0])))
+    dnm = abs(nm[-1] - nm[0]) / (samples - 1)
+    distance = max(1, round(0.15 / dnm))
+    noise_wlen = max(5, round(2.0 / dnm))
+    peak_wlen = max(9, round(6.0 / dnm))
+    smooth_sigma = min(0.7, 0.035 / dnm)
+    sqrt_div = float(np.sqrt(frame_divisor))
     for start, stop in changes.reshape(-1, 2):
-        profile = rgb_raw[start:stop].sum(axis=1)
-        peaks, _ = find_peaks(profile, prominence=prominence, distance=distance)
-        peak_positions.extend(start + subpixel_peak(profile, peak) for peak in peaks)
+        seg = rgb_raw[start:stop]
+        s_rgb = gaussian_filter1d(seg, smooth_sigma, axis=0) if smooth_sigma >= 0.25 and len(seg) >= 5 else seg
+        if len(s_rgb) >= 9:
+            med_size = min(noise_wlen | 1, len(s_rgb) - (1 - len(s_rgb) % 2))
+            bg_rgb = np.stack([median_filter(s_rgb[:, c], size=med_size) for c in range(3)], axis=1)
+            res_rgb = s_rgb - bg_rgb
+            mads = np.array([1.4826 * np.median(np.abs(res_rgb[:, c] - np.median(res_rgb[:, c]))) for c in range(3)], dtype=np.float64)
+        else:
+            mads = np.zeros(3, dtype=np.float64)
+        chan_thresh = np.maximum((prominence / 4.0) * sqrt_div, 14.0 * mads)
+        score = np.linalg.norm(np.maximum(s_rgb, 0.0) / chan_thresh[None, :], axis=1)
+        raw_peaks, _ = find_peaks(score, prominence=1.0, distance=distance, wlen=min(peak_wlen, max(3, len(s_rgb))))
+        peak_positions.extend(start + center for center in _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh))
     rgb = rgb_raw / frame_divisor
     centers = np.interp(peak_positions, np.arange(samples), q)
     return {
@@ -79,32 +143,33 @@ def draw_spectrum(path, spectrum, title="Спектр"):
 
     q = spectrum["position"]
     nm = spectrum["wavelength_nm"]
-    fig = Figure(figsize=(19, 5), dpi=190, facecolor="#f7f8fa")
-    axes = fig.add_axes((0.07, 0.37, 0.89, 0.45))
+    fig = Figure(figsize=(19, 8.6), dpi=190, facecolor="#f7f8fa")
+    axes = fig.add_axes((0.07, 0.60, 0.89, 0.27))
     axes.imshow(np.asarray(spectrum["image"]), aspect="auto",
                 extent=(q[0], q[-1], 0, 1), interpolation="nearest")
     axes.set(xlim=(q[0], q[-1]), yticks=[])
-    fig.text(0.07, 0.94, title, fontsize=21, color="#102133")
-
-    top = axes.secondary_xaxis("top")
-    top.set_xlabel("Позиции правых краёв кадров", labelpad=8)
-    positions = [p for p in spectrum["frame_positions"] if q[-1] <= p <= q[0]]
-    labels = []
-    for position in positions:
-        if not labels or position - labels[-1] >= abs(q[0] - q[-1]) / 48:
-            labels.append(position)
-    top.set_xticks(labels, [f"{p:g}" for p in labels], fontsize=7)
-    top.set_xticks([p for p in positions if p not in labels], minor=True)
+    fig.text(0.07, 0.955, title, fontsize=21, color="#102133")
 
     def format_nm(value):
         return f"{value:g}".replace(".", ",")
 
-    ticks = MaxNLocator(nbins=12).tick_values(nm.min(), nm.max())
-    ticks = ticks[(ticks >= nm.min()) & (ticks <= nm.max())]
+    first_tick = np.ceil(nm.min() / 10.0) * 10.0
+    last_tick = np.floor(nm.max() / 10.0) * 10.0
+    ticks = np.arange(first_tick, last_tick + 0.5, 10.0) if last_tick >= first_tick else np.array([])
+    if len(ticks) < 2:
+        ticks = MaxNLocator(nbins=8).tick_values(nm.min(), nm.max())
+        ticks = ticks[(ticks >= nm.min()) & (ticks <= nm.max())]
     order = slice(None) if nm[-1] > nm[0] else slice(None, None, -1)
-    axes.set_xticks(np.interp(ticks, nm[order], q[order]), [format_nm(v) for v in ticks], fontsize=8)
-    axes.set_xlabel("Длина волны в воздухе, нм")
-    last_lane = [-np.inf] * 4
+    tick_positions = np.interp(ticks, nm[order], q[order])
+    tick_labels = [format_nm(v) for v in ticks]
+
+    top = axes.secondary_xaxis("top")
+    top.set_xlabel("Длина волны в воздухе, нм", labelpad=8)
+    top.set_xticks(tick_positions, tick_labels, fontsize=7)
+
+    axes.set_xticks(tick_positions)
+    axes.tick_params(axis="x", bottom=False, labelbottom=False)
+    last_lane = [-np.inf] * 3
     minimum_spacing = abs(q[0] - q[-1]) / 155
     for p, value in reversed(list(zip(spectrum["peak_positions"], spectrum["peak_wavelengths_nm"]))):
         lane = min(range(len(last_lane)), key=last_lane.__getitem__)
@@ -114,14 +179,28 @@ def draw_spectrum(path, spectrum, title="Спектр"):
         axes.plot([p, p], [0, -0.07], transform=axes.get_xaxis_transform(),
                   clip_on=False, linewidth=0.75, color="#51697f")
         label = f"{value:.2f}".replace(".", ",")
-        axes.annotate(label, (p, -0.24 - 0.12 * lane), xycoords=axes.get_xaxis_transform(),
+        axes.annotate(label, (p, -0.14 - 0.24 * lane), xycoords=axes.get_xaxis_transform(),
                       rotation=90, ha="center", va="top", fontsize=7, color="#102133")
-    for start, stop in np.flatnonzero(np.diff(np.r_[False, spectrum["extrapolated"], False])).reshape(-1, 2):
-        axes.axvspan(q[start], q[stop-1], alpha=0.2, color="#fab65a")
-    note = "Подписи под шкалой отмечают измеренные максимумы"
-    if np.any(spectrum["extrapolated"]):
-        note += "   ·   Выделены участки экстраполяции"
-    fig.text(0.07, 0.03, note, fontsize=9, color="#40556d")
+
+    intensity_axes = fig.add_axes((0.07, 0.10, 0.89, 0.25), facecolor="#ffffff")
+    intensity_axes.set_xlim(q[0], q[-1])
+    intensity_axes.set_xticks(tick_positions, tick_labels, fontsize=7)
+    intensity_axes.set_xlabel("Длина волны в воздухе, нм")
+    intensity_axes.grid(True, linestyle="--", alpha=0.35, color="#8e9caf")
+    with np.errstate(invalid="ignore"):
+        rgb_values = np.asarray(spectrum["rgb_signal"], dtype=np.float64)
+        mean_rgb = np.nanmean(rgb_values, axis=1)
+        intensity = np.where(spectrum["covered"], mean_rgb, np.nan)
+        ymax = float(np.nanmax(intensity)) if np.any(np.isfinite(intensity)) else 1.0
+    for p in spectrum["peak_positions"]:
+        intensity_axes.axvline(p, color="#51697f", linewidth=0.6, alpha=0.28)
+    intensity_axes.fill_between(q, 0.0, intensity, color="#3b7ea1", alpha=0.18)
+    intensity_axes.plot(q, intensity, color="#1b4965", linewidth=1.0)
+    intensity_axes.set_ylim(0, max(ymax * 1.08, 1.0))
+    intensity_axes.set_ylabel("Интенсивность", fontsize=9, color="#102133")
+    intensity_axes.tick_params(axis="y", labelsize=8)
+
+    fig.text(0.07, 0.02, "Подписи под спектром отмечают измеренные максимумы", fontsize=9, color="#40556d")
     fig.savefig(path)
 
 

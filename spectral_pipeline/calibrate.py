@@ -529,7 +529,7 @@ def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=F
     for _, strip in items:
         smooth = gaussian_filter1d(strip, 1.5, axis=1)
         # Subtract per-frame ambient baseline while preserving line colors and wide wings.
-        baseline = np.percentile(smooth, 5, axis=(0, 1), keepdims=True)
+        baseline = np.percentile(smooth, 50, axis=(0, 1), keepdims=True)
         cleaned.append(np.maximum(smooth - baseline, 0.0))
     offsets = _estimate_frame_offsets(positions, cleaned, scale, tilt, min_amp=1.5 * float(np.sqrt(max(signal_scale, 1.0))))
     merged = np.zeros((len(rows), span_px, 3), dtype=np.float64)
