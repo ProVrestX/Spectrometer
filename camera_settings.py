@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+from array import array
 import ctypes
 import ctypes.util
+import os
 import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -101,6 +103,38 @@ _CONTROL_TYPES: dict[str, type[ctypes._SimpleCData]] = {
     "sharpness": ctypes.c_uint16,
 }
 CONTROL_NAMES: tuple[str, ...] = tuple(_CONTROL_TYPES)
+
+_V4L2_CID_AUTO_WHITE_BALANCE = 0x0098090C
+_V4L2_CID_WHITE_BALANCE_TEMPERATURE = 0x0098091A
+_VIDIOC_G_CTRL = 0xC008561B
+_VIDIOC_S_CTRL = 0xC008561C
+
+
+def lock_v4l2_white_balance(device_id: bytes, temperature: int) -> int:
+    """Set and verify white balance while the selected V4L2 camera streams."""
+    import fcntl
+
+    fd = os.open(device_id, os.O_RDWR | os.O_NONBLOCK)
+    try:
+        def control(request: int, control_id: int, value: int = 0) -> int:
+            data = array("i", [control_id, value])
+            fcntl.ioctl(fd, request, data, True)
+            return data[1]
+
+        auto = _V4L2_CID_AUTO_WHITE_BALANCE
+        kelvin = _V4L2_CID_WHITE_BALANCE_TEMPERATURE
+        if control(_VIDIOC_G_CTRL, auto) != 0:
+            control(_VIDIOC_S_CTRL, auto, 0)
+        if control(_VIDIOC_G_CTRL, auto) != 0:
+            raise OSError("камера оставила включённым автоматический режим")
+        if control(_VIDIOC_G_CTRL, kelvin) != temperature:
+            control(_VIDIOC_S_CTRL, kelvin, temperature)
+        actual = control(_VIDIOC_G_CTRL, kelvin)
+        if control(_VIDIOC_G_CTRL, auto) != 0 or actual <= 0:
+            raise OSError("камера не подтвердила ручной режим и температуру")
+        return actual
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)

@@ -597,6 +597,9 @@ class MainWindow(QMainWindow):
         self.camera_status = QLabel()
         self.camera_status.setWordWrap(True)
         layout.addWidget(self.camera_status)
+        self.white_balance_status = QLabel()
+        self.white_balance_status.setWordWrap(True)
+        layout.addWidget(self.white_balance_status)
         return group
 
     @staticmethod
@@ -667,6 +670,7 @@ class MainWindow(QMainWindow):
         self.camera.image_captured.connect(self._show_photo)
         self.camera.video_frame_received.connect(self._show_video_frame)
         self.camera.error_occurred.connect(self._camera_error)
+        self.camera.white_balance_status_changed.connect(self.white_balance_status.setText)
 
     # --- Управление платой ---
 
@@ -1172,7 +1176,9 @@ class MainWindow(QMainWindow):
         if not self._automation_available(operation):
             return
         self._operation_restore_video = self._video_active
-        if not self._video_active:
+        if self._video_active:
+            self.camera.lock_white_balance()
+        else:
             if not self.camera.set_video_enabled(True):
                 return
             self._video_active = True

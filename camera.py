@@ -1,5 +1,6 @@
 """Capture still images and live video frames from cameras available to Qt Multimedia."""
 
+import sys
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -16,6 +17,8 @@ from PySide6.QtMultimedia import (
     QVideoFrameFormat,
     QVideoSink,
 )
+
+from camera_settings import WHITE_BALANCE_TEMPERATURE, lock_v4l2_white_balance
 
 
 CAPTURE_TIMEOUT_MS = 8_000
@@ -49,6 +52,7 @@ class CameraController(QObject):
     image_captured = Signal(QImage)
     video_frame_received = Signal(QImage)
     error_occurred = Signal(str)
+    white_balance_status_changed = Signal(str)
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
@@ -147,7 +151,37 @@ class CameraController(QObject):
         self._last_frame_time = 0.0
         self._video_enabled = True
         self._session.setVideoSink(self._video_sink)
+        self.lock_white_balance()
         return True
+
+    def lock_white_balance(self) -> None:
+        camera = self._camera
+        if camera is None or not camera.isActive() or self._device_id is None:
+            return
+        manual = QCamera.WhiteBalanceMode.WhiteBalanceManual
+        temperature = WHITE_BALANCE_TEMPERATURE
+        try:
+            if temperature <= 0:
+                raise ValueError("задайте положительную температуру в кельвинах")
+            if sys.platform == "linux" and self._device_id.startswith(b"/dev/video"):
+                actual = lock_v4l2_white_balance(self._device_id, temperature)
+            elif camera.isWhiteBalanceModeSupported(manual):
+                if camera.whiteBalanceMode() != manual or camera.colorTemperature() != temperature:
+                    camera.setColorTemperature(temperature)
+                actual = camera.colorTemperature()
+                if camera.whiteBalanceMode() != manual or actual <= 0:
+                    raise OSError("Qt не подтвердил ручной режим и температуру")
+            elif sys.platform == "win32":
+                from camera_white_balance_windows import lock_white_balance
+
+                actual = lock_white_balance(self._device_id, temperature)
+            else:
+                raise OSError("камера не предоставила управление ручным режимом")
+        except (OSError, ValueError) as error:
+            status = f"Баланс белого не зафиксирован. {error}"
+        else:
+            status = f"Баланс белого зафиксирован · {actual} К"
+        self.white_balance_status_changed.emit(status)
 
     def close(self) -> None:
         camera, image_capture = self._camera, self._image_capture
@@ -167,6 +201,7 @@ class CameraController(QObject):
             camera.deleteLater()
         if image_capture is not None:
             image_capture.deleteLater()
+        self.white_balance_status_changed.emit("")
         self._update_ready()
 
     # --- Обработка событий Qt Multimedia ---
@@ -198,7 +233,10 @@ class CameraController(QObject):
     def _on_camera_active_changed(self, active: bool) -> None:
         if self.sender() is not self._camera:
             return
-        if not active:
+        if active:
+            self.lock_white_balance()
+        else:
+            self.white_balance_status_changed.emit("")
             if self._video_enabled:
                 self._video_enabled = False
                 self._session.setVideoSink(None)
