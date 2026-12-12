@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QMenu,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -63,7 +64,7 @@ class _SpectrumPreview(QWidget):
     def __init__(self):
         super().__init__()
         self._image = QImage()
-        self.setMinimumSize(320, 180)
+        self.setMinimumSize(280, 100)
         self.setAccessibleName("Изображение спектра со шкалой длин волн")
 
     def set_image(self, image: QImage):
@@ -173,39 +174,27 @@ class SpectrumView(QWidget):
         self._poll.setInterval(50)
         self._poll.timeout.connect(self._collect_result)
 
-        layout = QVBoxLayout(self)
-        actions = QHBoxLayout()
-        open_folder = QPushButton("Папка серии…")
-        open_folder.clicked.connect(self._open_folder)
-        open_archive = QPushButton("ZIP серии…")
-        open_archive.clicked.connect(self._open_archive)
-        calibration = QPushButton("Файл калибровки…")
-        calibration.clicked.connect(self._select_calibration)
-        build_calibration = QPushButton("Собрать калибровку…")
-        build_calibration.clicked.connect(self._choose_calibration_inputs)
+        self.file_menu = QMenu("Файлы", self)
+        open_folder = self.file_menu.addAction("Папка серии…", self._open_folder)
+        open_archive = self.file_menu.addAction("ZIP серии…", self._open_archive)
+        calibration = self.file_menu.addAction("Файл калибровки…", self._select_calibration)
+        build_calibration = self.file_menu.addAction("Собрать калибровку…", self._choose_calibration_inputs)
         self._actions = (open_folder, open_archive, calibration, build_calibration)
-        for button in self._actions:
-            actions.addWidget(button)
-        actions.addStretch()
-        layout.addLayout(actions)
-        self._model_label = QLabel()
-        self._model_label.setWordWrap(True)
+        self.file_menu.addSeparator()
+        self._model_name = self.file_menu.addAction("")
+        self._model_name.setEnabled(False)
         self._show_calibration_name()
-        layout.addWidget(self._model_label)
+        self._open_result = self.file_menu.addAction("Открыть папку результата", self._open_result_folder)
+        self._open_result.setEnabled(False)
 
+        layout = QVBoxLayout(self)
         self.preview = _SpectrumPreview()
         layout.addWidget(self.preview, 1)
-        result_row = QHBoxLayout()
         self.status = QLabel("Откройте серию или завершите измерение в приложении.")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        result_row.addWidget(self.status, 1)
-        self._open_result = QPushButton("Открыть папку результата")
-        self._open_result.setEnabled(False)
-        self._open_result.clicked.connect(self._open_result_folder)
-        result_row.addWidget(self._open_result)
-        layout.addLayout(result_row)
+        layout.addWidget(self.status)
 
     @property
     def busy(self) -> bool:
@@ -252,9 +241,9 @@ class SpectrumView(QWidget):
         dialog.deleteLater()
 
     def _show_calibration_name(self):
-        self._model_label.setTextFormat(Qt.TextFormat.PlainText)
-        self._model_label.setText(f"Модель длин волн: {self._calibration_path.name}")
-        self._model_label.setToolTip(str(self._calibration_path))
+        name = self._calibration_path.name.replace("&", "&&")
+        self._model_name.setText(f"Модель длин волн: {name}")
+        self._model_name.setToolTip(str(self._calibration_path))
 
     def _submit(self, kind, message, work, *args) -> bool:
         if self._closed or self.busy or self._acquisition_active:
@@ -268,8 +257,8 @@ class SpectrumView(QWidget):
         return True
 
     def _update_actions(self):
-        for button in self._actions:
-            button.setEnabled(not self.busy and not self._acquisition_active and not self._closed)
+        for action in self._actions:
+            action.setEnabled(not self.busy and not self._acquisition_active and not self._closed)
 
     def _collect_result(self):
         future = self._future
@@ -287,6 +276,8 @@ class SpectrumView(QWidget):
                 self._result = result
                 self._open_result.setEnabled(True)
                 self.status.setText(f"Сохранены PNG и CSV в {result.parent}")
+                if not self._open_result_folder():
+                    self.status.setText(f"Сохранены PNG и CSV в {result.parent}. Не удалось открыть папку.")
                 self.result_ready.emit(result)
             else:
                 self._calibration_path = result
@@ -298,9 +289,10 @@ class SpectrumView(QWidget):
         self._update_actions()
         self.busy_changed.emit(False)
 
-    def _open_result_folder(self):
-        if self._result is not None:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._result.parent.resolve())))
+    def _open_result_folder(self) -> bool:
+        return self._result is not None and QDesktopServices.openUrl(
+            QUrl.fromLocalFile(str(self._result.parent.resolve()))
+        )
 
     def shutdown(self):
         self._closed = True

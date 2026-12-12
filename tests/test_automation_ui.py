@@ -95,7 +95,10 @@ class AutomationUITests(unittest.TestCase):
     def test_auto_calibration_launches_model_fit_on_spectrum_tab(self):
         window = self.window
         result = window._photo_dir / "calibration"
-        with patch.object(window.spectrum_view, "process_calibration", return_value=True) as process:
+        with patch.object(
+            window.spectrum_view, "process_calibration",
+            side_effect=lambda _folder: window.spectrum_view.busy_changed.emit(True),
+        ) as process:
             window.calibration.calibration_saved.emit(result)
             process.assert_called_once_with(result)
-            self.assertIs(window.main_tabs.currentWidget(), window.spectrum_view)
+            self.assertIs(window.bottom_tabs.currentWidget(), window.spectrum_view)

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -286,8 +287,18 @@ class MainWindow(QMainWindow):
         self.refresh_ports = QPushButton("Обновить")
         self.connect_board = QPushButton("Подключить")
         self.connection_status = QLabel()
+        self.spectrum_view = SpectrumView(CALIBRATION_FILE, self)
+        self.file_settings = QToolButton()
+        self.file_settings.setText("⋯")
+        self.file_settings.setAccessibleName("Настройки файлов")
+        self.file_settings.setToolTip("Настройки файлов")
+        self.file_settings.setFixedWidth(36)
+        self.file_settings.setStyleSheet("QToolButton::menu-indicator { width: 0px; }")
+        self.file_settings.setMenu(self.spectrum_view.file_menu)
+        self.file_settings.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         layout.addLayout(_hbox(
-            QLabel("COM-порт"), (self.ports, 1), self.refresh_ports, self.connect_board, (self.connection_status, 1)
+            QLabel("COM-порт"), (self.ports, 1), self.refresh_ports, self.connect_board,
+            (self.connection_status, 1), self.file_settings,
         ))
 
         self.board_status = QLabel()
@@ -316,26 +327,22 @@ class MainWindow(QMainWindow):
         panels.setSizes([460, 520])
         panels.setStretchFactor(0, 1)
 
-        journal_box = QGroupBox("Обмен с платой")
         self.journal = QPlainTextEdit()
         self.journal.setReadOnly(True)
         self.journal.setMaximumBlockCount(2000)
         self.journal.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.journal.setAccessibleName("Журнал обмена с платой")
-        QVBoxLayout(journal_box).addWidget(self.journal)
-
-        contents = QSplitter(Qt.Orientation.Vertical)
-        contents.setChildrenCollapsible(False)
-        contents.addWidget(panels)
-        contents.addWidget(journal_box)
-        contents.setStretchFactor(0, 1)
-        contents.setSizes([490, 170])
-        layout.addWidget(contents, 1)
-        self.spectrum_view = SpectrumView(CALIBRATION_FILE, self)
-        self.main_tabs = QTabWidget()
-        self.main_tabs.addTab(central, "COM")
-        self.main_tabs.addTab(self.spectrum_view, "Спектр")
-        self.setCentralWidget(self.main_tabs)
+        self.bottom_tabs = QTabWidget()
+        self.bottom_tabs.addTab(self.journal, "Обмен с платой")
+        self.bottom_tabs.addTab(self.spectrum_view, "Спектр")
+        self.contents = QSplitter(Qt.Orientation.Vertical)
+        self.contents.setChildrenCollapsible(False)
+        self.contents.addWidget(panels)
+        self.contents.addWidget(self.bottom_tabs)
+        self.contents.setStretchFactor(0, 1)
+        self.contents.setSizes([490, 170])
+        layout.addWidget(self.contents, 1)
+        self.setCentralWidget(central)
 
     def _build_controls(self) -> QWidget:
         controls = QWidget()
@@ -534,7 +541,7 @@ class MainWindow(QMainWindow):
         self.calibration.spectrum_saved.connect(self._on_spectrum_saved)
         self.calibration.calibration_saved.connect(self._on_calibration_saved)
         self.spectrum_view.calibration_changed.connect(self._on_calibration_file_changed)
-        self.spectrum_view.busy_changed.connect(self._update_automation_buttons)
+        self.spectrum_view.busy_changed.connect(self._on_spectrum_busy_changed)
 
         for operation in (self.calibration, self.focus):
             operation.active_changed.connect(self._on_operation_active_changed)
@@ -1012,12 +1019,22 @@ class MainWindow(QMainWindow):
         self._update_automation_buttons()
 
     def _on_spectrum_saved(self, folder: Path):
-        if self.spectrum_view.process_scan(folder):
-            self.main_tabs.setCurrentWidget(self.spectrum_view)
+        self.spectrum_view.process_scan(folder)
 
     def _on_calibration_saved(self, folder: Path):
-        if self.spectrum_view.process_calibration(folder):
-            self.main_tabs.setCurrentWidget(self.spectrum_view)
+        self.spectrum_view.process_calibration(folder)
+
+    def _on_spectrum_busy_changed(self, busy: bool):
+        if busy:
+            self._show_spectrum_panel()
+        self._update_automation_buttons()
+
+    def _show_spectrum_panel(self):
+        self.bottom_tabs.setCurrentWidget(self.spectrum_view)
+        upper, lower = self.contents.sizes()
+        needed = min(max(0, 300 - lower), max(0, upper - 260))
+        if needed:
+            self.contents.setSizes([upper - needed, lower + needed])
 
     def _focus_bounds(self):
         start, end, step = (int(field.text()) for field in (self.focus_from, self.focus_to, self.focus_step))
