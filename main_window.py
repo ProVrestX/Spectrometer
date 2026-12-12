@@ -456,7 +456,10 @@ class MainWindow(QMainWindow):
         calibration_form.addRow("От / до, тики", _hbox((self.calibration_from, 1), (self.calibration_to, 1)))
         calibration_form.addRow("Шаг, тики", self.calibration_step)
         self.calibrate = QPushButton("Калибровка")
-        calibration_form.addRow(self.calibrate)
+        self.calibrate.setToolTip("Снять опорные кадры с текущим фокусом")
+        self.auto_calibrate = QPushButton("Автокалибровка")
+        self.auto_calibrate.setToolTip("На каждой позиции найти фокус и записать положение матрицы")
+        calibration_form.addRow(_hbox(self.calibrate, self.auto_calibrate))
 
         spectrum_box = QGroupBox("Измерение спектра")
         spectrum_form = QFormLayout(spectrum_box)
@@ -529,6 +532,7 @@ class MainWindow(QMainWindow):
         self.board.log_line.connect(self._append_board_log)
         self.board.command_completed.connect(self._board_command_completed)
         self.calibration.spectrum_saved.connect(self._on_spectrum_saved)
+        self.calibration.calibration_saved.connect(self._on_calibration_saved)
         self.spectrum_view.calibration_changed.connect(self._on_calibration_file_changed)
         self.spectrum_view.busy_changed.connect(self._update_automation_buttons)
 
@@ -543,6 +547,7 @@ class MainWindow(QMainWindow):
         self.stop.clicked.connect(self._stop_board)
         self.automation_stop.clicked.connect(self._stop_board)
         self.calibrate.clicked.connect(self._start_calibration)
+        self.auto_calibrate.clicked.connect(self._start_auto_calibration)
         self.measure_spectrum.clicked.connect(self._start_measurement)
         self.autofocus.clicked.connect(self._start_autofocus)
         self.init_board.clicked.connect(lambda: self.board.send("INIT"))
@@ -701,9 +706,14 @@ class MainWindow(QMainWindow):
 
     def _update_automation_buttons(self, *_):
         scan_ready = self._automation_available(self.calibration)
-        self.calibrate.setEnabled(scan_ready and all(field.hasAcceptableInput() for field in (
+        calibration_ready = scan_ready and all(field.hasAcceptableInput() for field in (
             self.calibration_from, self.calibration_to, self.calibration_step,
-        )))
+        ))
+        focus_fields_valid = all(field.hasAcceptableInput() for field in (
+            self.focus_from, self.focus_to, self.focus_step,
+        ))
+        self.calibrate.setEnabled(calibration_ready)
+        self.auto_calibrate.setEnabled(calibration_ready and focus_fields_valid and not self.spectrum_view.busy)
         self.measure_spectrum.setEnabled(
             scan_ready and not self.spectrum_view.busy and self._wavelength_calibration is not None and all(field.hasAcceptableInput() for field in (
                 self.spectrum_from, self.spectrum_to, self.spectrum_step, self.spectrum_frames,
@@ -713,9 +723,7 @@ class MainWindow(QMainWindow):
         self.use_focus_model.setEnabled(scan_ready and has_focus)
         if not has_focus:
             self.use_focus_model.setChecked(False)
-        self.autofocus.setEnabled(self._automation_available(self.focus) and all(field.hasAcceptableInput() for field in (
-            self.focus_from, self.focus_to, self.focus_step,
-        )))
+        self.autofocus.setEnabled(self._automation_available(self.focus) and focus_fields_valid)
         self.measure_spectrum.setToolTip(
             "Диапазон по длинам волн в центре кадра" if self._wavelength_calibration is not None
             else "Требуется действительный файл calibration.json"
@@ -966,6 +974,19 @@ class MainWindow(QMainWindow):
             int(self.calibration_to.text()), int(self.calibration_step.text()),
         )
 
+    def _start_auto_calibration(self):
+        bounds = self._focus_bounds()
+        if bounds is None or self.spectrum_view.busy:
+            return
+        start = int(self.calibration_from.text())
+        end = int(self.calibration_to.text())
+        if start == end:
+            self.camera_status.setText("Для модели фокуса нужны разные позиции призмы.")
+            return
+        self._start_operation(
+            self.calibration, self._photo_dir, start, end, int(self.calibration_step.text()), autofocus=bounds,
+        )
+
     def _start_measurement(self):
         calibration = self._wavelength_calibration
         if calibration is None or self.spectrum_view.busy:
@@ -994,12 +1015,21 @@ class MainWindow(QMainWindow):
         if self.spectrum_view.process_scan(folder):
             self.main_tabs.setCurrentWidget(self.spectrum_view)
 
-    def _start_autofocus(self):
+    def _on_calibration_saved(self, folder: Path):
+        if self.spectrum_view.process_calibration(folder):
+            self.main_tabs.setCurrentWidget(self.spectrum_view)
+
+    def _focus_bounds(self):
         start, end, step = (int(field.text()) for field in (self.focus_from, self.focus_to, self.focus_step))
         if start >= end:
             self.camera_status.setText("Начало поиска фокуса должно быть меньше конца.")
-            return
-        self._start_operation(self.focus, start, end, step)
+            return None
+        return start, end, step
+
+    def _start_autofocus(self):
+        bounds = self._focus_bounds()
+        if bounds is not None:
+            self._start_operation(self.focus, *bounds)
 
     def _start_operation(self, operation, *args, **kwargs):
         if not self._automation_available(operation):

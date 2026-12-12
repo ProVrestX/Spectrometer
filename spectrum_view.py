@@ -44,16 +44,17 @@ def _check_calibration(path: Path) -> Path:
     return path
 
 
-def _build_calibration(sources: list[Path], focus_csv: Path | None) -> Path:
+def _build_calibration(sources: list[Path], focus_csv: Path | None, output: Path | None = None) -> Path:
     from spectral_pipeline.calibrate import build
 
-    parent = sources[0].parent
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output = parent / f"calibration_model_{stamp}"
-    suffix = 2
-    while output.exists():
-        output = parent / f"calibration_model_{stamp}_{suffix}"
-        suffix += 1
+    if output is None:
+        parent = sources[0].parent
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        output = parent / f"calibration_model_{stamp}"
+        suffix = 2
+        while output.exists():
+            output = parent / f"calibration_model_{stamp}_{suffix}"
+            suffix += 1
     build(sources, output, focus_samples=focus_csv)
     return output / "calibration.json"
 
@@ -218,6 +219,12 @@ class SpectrumView(QWidget):
         series = Path(path)
         return self._submit(
             "spectrum", f"Обработка серии {series.name}…", _process_series, series, self._calibration_path
+        )
+
+    def process_calibration(self, path: Path) -> bool:
+        return self._submit(
+            "calibration", "Автокалибровка: расчёт модели длины волны и фокуса…",
+            _build_calibration, [path], path / "focus_samples.csv", path,
         )
 
     def _open_folder(self):

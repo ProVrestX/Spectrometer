@@ -2,19 +2,22 @@
 
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+import csv
 from datetime import datetime
 import json
 from operator import index as integer_index
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QImage
 
-from autofocus import MATRIX_MAX, MATRIX_MIN
+from autofocus import MATRIX_MAX, MATRIX_MIN, focus_score
 from board_protocol import MAX_MOVE_DELTA
 from board_serial import BoardSerial
 from camera import CameraController
+from focus_search import FocusSearch
 from sum_photos import _write_png_rgb16
 
 
@@ -25,6 +28,7 @@ POSITION_TIMEOUT_MS = 120_000
 VERIFY_TIMEOUT_MS = 5_000
 SETTLE_MS = 180
 FRAME_TIMEOUT_MS = 5_000
+FOCUS_FRAMES = 3
 
 
 def scan_positions(start: int, end: int, step: int) -> list[int]:
@@ -71,10 +75,12 @@ def _focus_position(focus_target: Callable[[int], int], encoder: int) -> int:
     return position
 
 
-def _save_position(path: Path, image: QImage | np.ndarray, count: int, manifest: dict) -> None:
+def _save_position(path: Path, image: QImage | np.ndarray, count: int, manifest: dict, *, save_focus: bool = False) -> None:
     temporary_image = path.with_suffix(".png.tmp")
     manifest_path = path.parent / "positions.json"
     temporary_manifest = path.parent / "positions.json.tmp"
+    focus_path = path.parent / "focus_samples.csv"
+    temporary_focus = path.parent / "focus_samples.csv.tmp"
     try:
         if isinstance(image, QImage):
             if not image.save(str(temporary_image), "PNG"):
@@ -86,15 +92,25 @@ def _save_position(path: Path, image: QImage | np.ndarray, count: int, manifest:
         temporary_manifest.write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
+        if save_focus:
+            samples = {row["actual_encoder_ticks"]: row["matrix_steps"] for row in manifest["positions"]}
+            with temporary_focus.open("w", encoding="utf-8", newline="") as file:
+                writer = csv.writer(file)
+                writer.writerow(("scan_position", "focus_position"))
+                writer.writerows(sorted(samples.items()))
         temporary_image.replace(path)
         try:
             temporary_manifest.replace(manifest_path)
         except OSError:
             path.unlink(missing_ok=True)
             raise
+        if save_focus:
+            temporary_focus.replace(focus_path)
     finally:
         temporary_image.unlink(missing_ok=True)
         temporary_manifest.unlink(missing_ok=True)
+        if save_focus:
+            temporary_focus.unlink(missing_ok=True)
 
 
 class CalibrationController(QObject):
@@ -103,6 +119,7 @@ class CalibrationController(QObject):
     camera_status_changed = Signal(str)
     log_message = Signal(str, str)
     spectrum_saved = Signal(object)
+    calibration_saved = Signal(object)
 
     def __init__(self, board: BoardSerial, camera: CameraController, parent: QObject | None = None):
         super().__init__(parent)
@@ -120,6 +137,10 @@ class CalibrationController(QObject):
         self._discard_frame = False
         self._actual_position = 0
         self._focus_target: Callable[[int], int] | None = None
+        self._autofocus: tuple[int, int, int] | None = None
+        self._focus_search: FocusSearch | None = None
+        self._focus_hint: int | None = None
+        self._focus_scores: list[float] = []
         self._matrix_position: int | None = None
         self._matrix_target: int | None = None
         self._matrix_reached = False
@@ -144,6 +165,8 @@ class CalibrationController(QObject):
 
     @property
     def mode_label(self) -> str:
+        if self._autofocus is not None:
+            return "Автокалибровка"
         return "Измерение спектра" if self._measurement else "Калибровка"
 
     @property
@@ -158,6 +181,8 @@ class CalibrationController(QObject):
             detail = "поиск нуля матрицы"
         elif self._stage == "moving_matrix":
             detail = f"установка фокуса, матрица → {self._matrix_target} шагов"
+        elif self._stage == "focus_frames":
+            detail = f"оценка резкости при {self._actual_position} тиках и {self._matrix_position} шагах матрицы"
         elif self._stage == "run_off":
             detail = "выключение драйверов"
         else:
@@ -184,6 +209,7 @@ class CalibrationController(QObject):
         frames_per_position: int = 1,
         measurement: bool = False,
         focus_target: Callable[[int], int] | None = None,
+        autofocus: tuple[int, int, int] | None = None,
     ) -> bool:
         if self._active or self._board.connection != "connected" or self._board.activity != "idle":
             return False
@@ -197,9 +223,20 @@ class CalibrationController(QObject):
                     raise ValueError("Функция фокуса применяется при измерении спектра.")
                 for position in positions:
                     _focus_position(focus_target, position)
+            if autofocus is not None:
+                if measurement or focus_target is not None:
+                    raise ValueError("Поиск фокуса на каждом кадре доступен в режиме автокалибровки.")
+                minimum, maximum, focus_step = autofocus
+                if (
+                    any(type(value) is not int for value in (minimum, maximum, focus_step))
+                    or not MATRIX_MIN <= minimum < maximum <= MATRIX_MAX
+                    or not 1 <= focus_step <= MATRIX_MAX
+                ):
+                    raise ValueError("Укажите возрастающий диапазон матрицы 0–7400 шагов и положительный шаг поиска.")
             output = self._make_output_dir(photo_dir)
-        except (OSError, ValueError) as error:
-            self.camera_status_changed.emit(f"{self.mode_label}: {error}")
+        except (OSError, TypeError, ValueError) as error:
+            mode = "Автокалибровка" if autofocus is not None else self.mode_label
+            self.camera_status_changed.emit(f"{mode}: {error}")
             return False
 
         self._active = True
@@ -211,6 +248,9 @@ class CalibrationController(QObject):
         self._accumulator = None
         self._frame_count = 0
         self._focus_target = focus_target
+        self._autofocus = autofocus
+        self._focus_search = None
+        self._focus_hint = None
         self._matrix_position = self._matrix_target = None
         self._matrix_reached = False
         self.camera_status_changed.emit(f"{self.mode_label}: {output.parent.name}/{output.name}")
@@ -265,7 +305,7 @@ class CalibrationController(QObject):
         if self._stage == "verify_stop":
             self._send("home", "HOME")
         elif self._stage == "verify_home":
-            if self._focus_target is not None:
+            if self._focus_target is not None or self._autofocus is not None:
                 self._send("home_matrix", "HOMEM")
                 return
             self._enable_prism()
@@ -321,12 +361,15 @@ class CalibrationController(QObject):
         elif self._stage == "run_off":
             output = self._output_dir
             measurement = self._measurement
+            autocalibration = self._autofocus is not None
             self._finish(
                 f"{self.mode_label}: сохранено {len(self._records)} фото в "
                 f"{output.parent.name}/{output.name}"
             )
             if measurement:
                 self.spectrum_saved.emit(output)
+            elif autocalibration:
+                self.calibration_saved.emit(output)
 
     def _next_position(self) -> None:
         if len(self._records) == len(self._positions):
@@ -351,6 +394,10 @@ class CalibrationController(QObject):
             self._fail(f"заданная позиция {target}, фактическая {actual} тиков")
             return
         self._actual_position = actual
+        if self._autofocus is not None:
+            self._focus_search = FocusSearch(*self._autofocus, self._focus_hint)
+            self._advance_focus()
+            return
         if self._focus_target is None:
             self._start_frames()
             return
@@ -359,8 +406,25 @@ class CalibrationController(QObject):
         except ValueError as error:
             self._fail(str(error))
             return
+        self._move_matrix(target)
+
+    def _advance_focus(self) -> None:
+        target = self._focus_search.next_position()
+        if target is not None:
+            self._move_matrix(target)
+            return
+        best = self._focus_search.best_position
+        if best is None:
+            self._fail(f"При {self._actual_position} тиках камера не видит достаточно резких линий спектра")
+            return
+        self._focus_hint = best
+        self._focus_search = None
+        self.log_message.emit("INFO", f"Автокалибровка: призма {self._actual_position} тиков, фокус {best} шагов")
+        self._move_matrix(best)
+
+    def _move_matrix(self, target: int) -> None:
         if target == self._matrix_position:
-            self._start_frames()
+            self._matrix_ready()
             return
         self._matrix_target = target
         self._matrix_reached = False
@@ -378,6 +442,32 @@ class CalibrationController(QObject):
         self._stage = "settling_matrix"
         self._timer.start(SETTLE_MS)
 
+    def _matrix_ready(self) -> None:
+        if self._focus_search is None:
+            self._start_frames()
+            return
+        self._stage = "focus_frames"
+        self._discard_frame = True
+        self._frame_count = 0
+        self._focus_scores = []
+        self.board_status_changed.emit(self.board_status)
+        self._timer.start(FRAME_TIMEOUT_MS)
+
+    def _score_frame(self, image: QImage) -> None:
+        try:
+            score = focus_score(image)
+        except (ValueError, MemoryError) as error:
+            self._fail(f"Не удалось оценить резкость кадра: {error}")
+            return
+        if score is not None:
+            self._focus_scores.append(score)
+        self._frame_count += 1
+        if self._frame_count == FOCUS_FRAMES:
+            self._timer.stop()
+            value = median(self._focus_scores) if len(self._focus_scores) >= 2 else None
+            self._focus_search.record(self._matrix_position, value)
+            self._advance_focus()
+
     def _start_frames(self) -> None:
         self._stage = "frames"
         self._frame_count = 0
@@ -386,12 +476,15 @@ class CalibrationController(QObject):
         self._timer.start(FRAME_TIMEOUT_MS)
 
     def _on_video_frame(self, image: QImage) -> None:
-        if not self._active or self._stage != "frames" or image.isNull():
+        if not self._active or self._stage not in {"focus_frames", "frames"} or image.isNull():
             return
-        self._timer.start(FRAME_TIMEOUT_MS)
         if self._discard_frame:
             self._discard_frame = False
             return
+        if self._stage == "focus_frames":
+            self._score_frame(image)
+            return
+        self._timer.start(FRAME_TIMEOUT_MS)
         self._frame_count += 1
         count = self._frames_per_position
         if self._measurement:
@@ -423,7 +516,7 @@ class CalibrationController(QObject):
             "target_encoder_ticks": self._positions[index - 1],
             "actual_encoder_ticks": actual,
         }
-        if self._focus_target is not None:
+        if self._focus_target is not None or self._autofocus is not None:
             record["matrix_steps"] = self._matrix_position
         manifest = {
             "format_version": 1,
@@ -436,7 +529,8 @@ class CalibrationController(QObject):
         self._current_record = record
         self._accumulator = None
         self._write_task = self._save_pool.submit(
-            _save_position, self._output_dir / name, image, self._frames_per_position, manifest
+            _save_position, self._output_dir / name, image, self._frames_per_position, manifest,
+            save_focus=self._autofocus is not None,
         )
         self._timer.start(40)
 
@@ -469,13 +563,14 @@ class CalibrationController(QObject):
         if self._stage == "settling":
             self._send("read_position", "POS?")
         elif self._stage == "settling_matrix":
-            self._start_frames()
+            self._matrix_ready()
         elif self._stage == "writing":
             self._poll_write()
         else:
             failure = {
                 "moving": "призма не подтвердила достижение позиции",
                 "moving_matrix": "матрица не подтвердила достижение фокуса",
+                "focus_frames": "камера не передала свежие кадры для автофокуса",
                 "frames": "камера не передала свежий кадр",
             }.get(self._stage, "плата не подтвердила состояние")
             self._fail(failure)
@@ -490,6 +585,8 @@ class CalibrationController(QObject):
         self._stage = self._expected = ""
         self._accumulator = None
         self._focus_target = None
+        self._autofocus = None
+        self._focus_search = None
         self._current_record = None
         if self._write_task is not None:
             self._write_task.cancel()
