@@ -525,12 +525,13 @@ def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=F
     rows = np.arange((STRIP_END - STRIP_START) // ROW_BIN)
     y = STRIP_START + (ROW_BIN - 1) / 2 + ROW_BIN * rows
     tilt = (y / y_scale - model["reference_y_px"]) * model["tilt_dx_per_dy"] * x_scale
+    max_val = 255.0 * max(float(signal_scale), 1.0)
     cleaned = []
     for _, strip in items:
         smooth = gaussian_filter1d(strip, 1.5, axis=1)
-        # Subtract per-frame ambient baseline while preserving line colors and wide wings.
-        baseline = np.percentile(smooth, 50, axis=(0, 1), keepdims=True)
-        cleaned.append(np.maximum(smooth - baseline, 0.0))
+        # Subtract per-frame baseline while preserving the white point so glare cannot invert saturated line colors.
+        baseline = np.minimum(np.percentile(smooth, 50, axis=(0, 1), keepdims=True), 0.90 * max_val)
+        cleaned.append(np.maximum(smooth - baseline, 0.0) * (max_val / (max_val - baseline)))
     offsets = _estimate_frame_offsets(positions, cleaned, scale, tilt, min_amp=1.5 * float(np.sqrt(max(signal_scale, 1.0))))
     merged = np.zeros((len(rows), span_px, 3), dtype=np.float64)
     weights = np.zeros(merged.shape[:2], dtype=np.float64)
