@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d, median_filter
-from scipy.signal import find_peaks
+from scipy.signal import find_peaks, peak_widths
 
 from .calibrate import describe_scan, stitch, subpixel_peak, load_calibration, wavelength
 from .frames import scan_metadata, scan_sources
@@ -14,33 +14,74 @@ from .frames import scan_metadata, scan_sources
 DEFAULT_PROMINENCE = 18.0
 
 
-def _valley_ratio(s_rgb, a, b, chan_thresh) -> float:
-    """Smallest valley-to-peak ratio across active channels and total intensity."""
+def _valley_ratio(s_rgb, a, b, chan_thresh, pad) -> float:
+    """Smallest pedestal-adjusted valley-to-peak ratio across active channels and total intensity."""
+    n = len(s_rgb)
+    lo = max(0, a - pad)
+    hi = min(n, b + pad + 1)
     ratios = []
     tot = s_rgb.sum(axis=1)
-    h_tot = float(min(tot[a], tot[b]))
+    floor_tot = float(min(tot[lo : a + 1].min(), tot[b : hi].min()))
+    h_tot = float(min(tot[a], tot[b])) - floor_tot
     if h_tot > 0:
-        ratios.append(float(tot[a : b + 1].min()) / h_tot)
+        ratios.append(max(0.0, float(tot[a : b + 1].min()) - floor_tot) / h_tot)
     for c in range(3):
-        hc = float(min(s_rgb[a, c], s_rgb[b, c]))
+        col = s_rgb[:, c]
+        floor_c = float(min(col[lo : a + 1].min(), col[b : hi].min()))
+        hc = float(min(col[a], col[b])) - floor_c
         if hc >= chan_thresh[c]:
-            ratios.append(float(s_rgb[a : b + 1, c].min()) / hc)
+            ratios.append(max(0.0, float(col[a : b + 1].min()) - floor_c) / hc)
     return min(ratios) if ratios else 1.0
 
 
-def _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh, max_valley_ratio=0.50) -> list[float]:
+def _is_wing_peak(tot, fwhm_map, seg_nm, a, b, min_excess, dnm) -> bool:
+    """Detect a sharp optical line riding on the steep decaying wing of a brighter line."""
+    if abs(float(seg_nm[b] - seg_nm[a])) < 0.80:
+        return False
+    n = len(tot)
+    v = int(a + np.argmin(tot[a : b + 1]))
+    min_fwhm = max(0.25, 2.5 * dnm)
+    step = max(4, round(1.0 / dnm))
+    if tot[a] >= 1.35 * tot[b] and v < b:
+        if fwhm_map[b] < min_fwhm:
+            return False
+        r = min(n - 1, b + max(b - v, step))
+        if r <= b or tot[r] >= 0.68 * tot[v]:
+            return False
+        wing = tot[v] + (b - v) / (r - v) * (tot[r] - tot[v])
+        return (tot[b] - wing) >= max(min_excess, 0.16 * wing)
+    if tot[b] >= 1.35 * tot[a] and a < v:
+        if fwhm_map[a] < min_fwhm:
+            return False
+        l = max(0, a - max(v - a, step))
+        if l >= a or tot[l] >= 0.68 * tot[v]:
+            return False
+        wing = tot[l] + (a - l) / (v - l) * (tot[v] - tot[l])
+        return (tot[a] - wing) >= max(min_excess, 0.16 * wing)
+    return False
+
+
+def _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh, seg_nm, dnm, max_valley_ratio=0.50) -> list[float]:
     """Merge unresolved sub-peaks on wide lines into one centered position."""
     if not len(raw_peaks):
         return []
+    widths = peak_widths(score, raw_peaks, rel_height=0.5)[0] * dnm
+    fwhm_map = {int(p): float(w) for p, w in zip(raw_peaks, widths)}
+    intensity = s_rgb.sum(axis=1)
+    min_excess = float(chan_thresh.sum())
+    pad = max(6, round(2.5 / dnm))
     groups = [[int(raw_peaks[0])]]
     for p in raw_peaks[1:]:
         p = int(p)
-        if _valley_ratio(s_rgb, groups[-1][-1], p, chan_thresh) > max_valley_ratio:
+        prev = groups[-1][-1]
+        if (
+            _valley_ratio(s_rgb, prev, p, chan_thresh, pad) > max_valley_ratio
+            and not _is_wing_peak(intensity, fwhm_map, seg_nm, prev, p, min_excess, dnm)
+        ):
             groups[-1].append(p)
         else:
             groups.append([p])
 
-    intensity = s_rgb.sum(axis=1)
     n = len(intensity)
     centers: list[float] = []
     for gi, grp in enumerate(groups):
@@ -111,10 +152,12 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
             mads = np.array([1.4826 * np.median(np.abs(res_rgb[:, c] - np.median(res_rgb[:, c]))) for c in range(3)], dtype=np.float64)
         else:
             mads = np.zeros(3, dtype=np.float64)
-        chan_thresh = np.maximum((prominence / 4.0) * sqrt_div, 14.0 * mads)
+        chan_thresh = np.maximum((prominence / 6.0) * sqrt_div, 14.0 * mads)
         score = np.linalg.norm(np.maximum(s_rgb, 0.0) / chan_thresh[None, :], axis=1)
         raw_peaks, _ = find_peaks(score, prominence=1.0, distance=distance, wlen=min(peak_wlen, max(3, len(s_rgb))))
-        peak_positions.extend(start + center for center in _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh))
+        peak_positions.extend(
+            start + center for center in _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh, nm[start:stop], dnm)
+        )
     rgb = rgb_raw / frame_divisor
     centers = np.interp(peak_positions, np.arange(samples), q)
     return {
@@ -187,11 +230,12 @@ def draw_spectrum(path, spectrum, title="Спектр"):
     intensity_axes.set_xticks(tick_positions, tick_labels, fontsize=7)
     intensity_axes.set_xlabel("Длина волны в воздухе, нм")
     intensity_axes.grid(True, linestyle="--", alpha=0.35, color="#8e9caf")
-    with np.errstate(invalid="ignore"):
-        rgb_values = np.asarray(spectrum["rgb_signal"], dtype=np.float64)
-        mean_rgb = np.nanmean(rgb_values, axis=1)
-        intensity = np.where(spectrum["covered"], mean_rgb, np.nan)
-        ymax = float(np.nanmax(intensity)) if np.any(np.isfinite(intensity)) else 1.0
+    covered = np.asarray(spectrum["covered"], dtype=bool)
+    rgb_values = np.asarray(spectrum["rgb_signal"], dtype=np.float64)
+    intensity = np.full(len(q), np.nan, dtype=np.float64)
+    if np.any(covered):
+        intensity[covered] = np.nanmean(rgb_values[covered], axis=1)
+    ymax = float(np.nanmax(intensity)) if np.any(np.isfinite(intensity)) else 1.0
     for p in spectrum["peak_positions"]:
         intensity_axes.axvline(p, color="#51697f", linewidth=0.6, alpha=0.28)
     intensity_axes.fill_between(q, 0.0, intensity, color="#3b7ea1", alpha=0.18)
