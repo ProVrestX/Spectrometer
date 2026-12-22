@@ -1,0 +1,321 @@
+\documentclass[10pt,a4paper]{article}
+
+% --- Шрифты и русский язык (сборка через XeLaTeX) ---
+\usepackage{fontspec}
+\setmainfont{Liberation Serif}
+\setsansfont{Liberation Sans}
+\setmonofont[Scale=0.88]{Liberation Mono}
+
+\usepackage{polyglossia}
+\setdefaultlanguage{russian}
+\setotherlanguage{english}
+
+% --- Вёрстка, таблицы, списки, графика ---
+\usepackage[margin=16mm,headheight=14pt]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, shapes.geometric, fit}
+\usepackage{hyperref}
+
+\definecolor{accent}{HTML}{1B4F72}
+\definecolor{subaccent}{HTML}{2E86AB}
+\definecolor{bgsoft}{HTML}{F4F7FA}
+\definecolor{bordercol}{HTML}{B8C7D6}
+\definecolor{codebg}{HTML}{F5F6F8}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=accent,
+    urlcolor=accent,
+    pdftitle={Документация прошивки платы спектрометра (Teensy 4.1)},
+    pdfauthor={Lab\_ust Spectrometer}
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+\setlength{\LTcapwidth}{\linewidth}
+\setlist[itemize]{leftmargin=5mm, itemsep=1.2pt, topsep=1.5pt}
+\setlist[enumerate]{leftmargin=5.5mm, itemsep=1.2pt, topsep=1.5pt}
+
+\newcommand{\cmd}[1]{\texttt{#1}}
+\newcommand{\codeblock}[1]{%
+    \par\vspace{2pt}%
+    \noindent\colorbox{codebg}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{\ttfamily\small #1}}%
+    \par\vspace{3pt}%
+}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+
+\begin{document}
+
+% --- Компактный заголовок (техническая документация) ---
+\begin{center}
+    {\LARGE\bfseries\color{accent} Прошивка платы спектрометра (Teensy~4.1)}\\[3pt]
+    {\large Краткая техническая документация и справочник протокола Serial}\\[4pt]
+    {\small\color{black!65} Идентификатор устройства: \cmd{Lab\_ust\_Spectrometer interface v. 1.0 (C) 2026} \enspace|\enspace Платформа: IMXRT1062 (600~МГц), PlatformIO / Arduino}
+\end{center}
+\vspace{-2pt}
+\noindent\color{accent}\rule{\linewidth}{1.1pt}\color{black}
+\vspace{-4pt}
+
+{\small\tableofcontents}
+\vspace{4pt}
+\noindent\color{bordercol}\rule{\linewidth}{0.5pt}\color{black}
+
+% ==========================================================================
+\section{Назначение и архитектура}
+
+Прошивка управляет тремя шаговыми двигателями спектрометра, аппаратным квадратурным энкодером призмы и тремя концевыми выключателями, обеспечивая текстовый интерфейс управления по USB~Serial (\cmd{115200}~бод).
+
+\textbf{Среда и зависимости} (\cmd{board/platformio.ini}):
+\begin{itemize}
+    \item \cmd{platform = teensy}, \cmd{board = teensy41}, \cmd{framework = arduino}, \cmd{upload\_protocol = teensy-cli}.
+    \item Библиотеки: \cmd{AccelStepper} (генерация импульсов \cmd{STEP/DIR} с разгоном и торможением) и \cmd{QuadEncoder} (аппаратный счёт квадратурных импульсов энкодера на i.MX~RT1062).
+\end{itemize}
+
+\begin{table}[H]
+\centering\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\linewidth}{@{} L{34mm} X @{}}
+\toprule
+\textbf{Файл} & \textbf{Назначение} \\
+\midrule
+\cmd{platformio.ini} & Конфигурация сборки и прошивки под \cmd{teensy41} (\cmd{teensy-cli}). \\
+\cmd{include/motors.h} & Распиновка, конфигурационные макросы (скорости, таймауты, пределы) и публичный API осей. \\
+\cmd{src/motors.cpp} & Управление питанием \cmd{EN}, фильтрация энкодера, защита концевиков, \cmd{HOME}/\cmd{HOMEM}, позиционирование по энкодеру (\cmd{SETPE}/\cmd{MOVPE}), масштабирование \cmd{MS} и ограничение хода матрицы. \\
+\cmd{include/cmd.h} & Публичный интерфейс текстового парсера (\cmd{serial\_poll}, \cmd{process\_cmd}). \\
+\cmd{src/cmd.cpp} & Таблица из 24 команд, валидация целых аргументов и форматированные ответы (\cmd{replyf}). \\
+\cmd{src/main.cpp} & Точка входа: \cmd{setup()}, неблокирующий \cmd{loop()}, буфер приёма Serial и потоковая телеметрия \cmd{POS:}. \\
+\bottomrule
+\end{tabularx}
+\caption{Структура исходных файлов прошивки в папке \cmd{board/}.}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    node distance=6mm and 8mm,
+    font=\sffamily\footnotesize,
+    box/.style={
+        draw=accent, rounded corners=2pt, fill=bgsoft,
+        align=center, minimum height=10mm, inner sep=4pt, line width=0.65pt
+    },
+    hw/.style={
+        draw=subaccent, rounded corners=2pt, fill=white,
+        align=center, minimum height=9mm, inner sep=3.5pt, line width=0.65pt
+    },
+    arr/.style={-{Stealth[length=2.2mm,width=1.6mm]}, thick, color=accent}
+]
+    \node[box, minimum width=24mm] (pc) {\textbf{Хост ПК}\\Serial 115200};
+    \node[box, right=of pc, minimum width=28mm] (main) {\textbf{\cmd{main.cpp}}\\\cmd{serial\_poll()}\\телеметрия \cmd{POS:}};
+    \node[box, right=of main, minimum width=27mm] (cmd) {\textbf{\cmd{cmd.cpp}}\\таблица 24 команд\\\cmd{replyf()}};
+    \node[box, right=of cmd, minimum width=36mm] (mot) {\textbf{\cmd{motors.cpp}}\\\cmd{update\_prism()}\\\cmd{update\_matrix()}\\{\scriptsize\cmd{HOME} / \cmd{HOMEM} / \cmd{EN}}};
+
+    \node[hw, below=9mm of mot, xshift=-19mm, minimum width=38mm] (prism) {\textbf{Призма}\\STEP/DIR/EN/MS\\QuadEncoder ch.\,2\\Концевики MIN, MAX};
+    \node[hw, below=9mm of mot, xshift=21mm, minimum width=38mm] (matrix) {\textbf{Матрица (X + Y)}\\2$\times$\,STEP/DIR/EN (DIR inv.)\\Общий \cmd{MATRIX\_MIN}\\Ход \cmd{0..7400} шагов};
+
+    \draw[arr, <->] (pc) -- node[above, font=\scriptsize] {CR/LF} (main);
+    \draw[arr, <->] (main) -- node[above, font=\scriptsize] {строки} (cmd);
+    \draw[arr, <->] (cmd) -- node[above, font=\scriptsize] {API} (mot);
+    \draw[arr, <->] ([xshift=-8mm]mot.south) -- (prism.north);
+    \draw[arr, <->] ([xshift=8mm]mot.south) -- (matrix.north);
+\end{tikzpicture}
+\caption{Структурная схема прошивки и подключаемой периферии.}
+\end{figure}
+
+% ==========================================================================
+\section{Аппаратное подключение (распиновка Teensy~4.1)}
+
+Все сигналы управления шаговыми драйверами, энкодером и концевыми выключателями сведены в таблице ниже.
+
+\begin{table}[H]
+\centering\small
+\renewcommand{\arraystretch}{1.15}
+\begin{tabularx}{\linewidth}{@{} L{35mm} L{43mm} L{29mm} X @{}}
+\toprule
+\textbf{Узел} & \textbf{Пины / константы} & \textbf{Режим / полярность} & \textbf{Примечания} \\
+\midrule
+Призма: шаги и напр. & \cmd{STEP=8}, \cmd{DIR=9} & Выход (\cmd{DRIVER}) & \cmd{PRISM\_MOTOR\_STEP}, \cmd{PRISM\_MOTOR\_DIR} \\
+Призма: питание & \cmd{EN=10} & Active LOW & \cmd{0}~--- вкл., \cmd{1}~--- выкл. (автоотключение) \\
+Призма: микрошаг & \cmd{MS=7} & Выход & \cmd{0}~--- крупный шаг, \cmd{1}~--- дробление 1/16 \\
+Призма: энкодер & \cmd{A=2}, \cmd{B=3} (канал~2) & \cmd{QuadEncoder}, pull-up выкл. & Аппаратный фильтр + гистерезис 2~тика \\
+Призма: концевики & \cmd{MIN=4}, \cmd{MAX=5} & \cmd{INPUT}, active LOW & \cmd{0}~--- нажат, \cmd{1}~--- отпущен \\
+\midrule
+Матрица X: драйвер & \cmd{STEP=25}, \cmd{DIR=26}, \cmd{EN=27} & \cmd{EN} active LOW & Пин \cmd{DIR} инвертирован программно \\
+Матрица Y: драйвер & \cmd{STEP=30}, \cmd{DIR=31}, \cmd{EN=32} & \cmd{EN} active LOW & Пин \cmd{DIR} инвертирован программно \\
+Матрица: концевик & \cmd{MATRIX\_MIN=6} & \cmd{INPUT\_PULLUP}, active LOW & Расположен в отрицательном направлении \\
+\bottomrule
+\end{tabularx}
+\caption{Назначение выводов Teensy~4.1 (источник: \cmd{board/include/motors.h}).}
+\end{table}
+
+% ==========================================================================
+\section{Конфигурационные параметры (\cmd{motors.h})}
+
+Скорости, ускорения, таймауты, фильтры и программные пределы задаются макросами в \cmd{board/include/motors.h}.
+
+\begin{table}[H]
+\centering\footnotesize
+\renewcommand{\arraystretch}{1.08}
+\begin{tabularx}{\linewidth}{@{} L{62mm} L{26mm} X @{}}
+\toprule
+\textbf{Макрос} & \textbf{Значение} & \textbf{Назначение} \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{\color{accent}Аппаратный и программный фильтр энкодера призмы}} \\
+\cmd{PRISM\_ENC\_CHANNEL} & \cmd{2} & Аппаратный канал \cmd{QuadEncoder} (1..4) \\
+\cmd{PRISM\_ENC\_PULLUPS} & \cmd{0} & Внутренняя подтяжка фаз A/B (\cmd{0}~--- выкл.) \\
+\cmd{PRISM\_ENC\_FILTER\_COUNT} & \cmd{7} & Число совпадений подряд (0..7 $\to$ 3..10 выборок) \\
+\cmd{PRISM\_ENC\_FILTER\_PERIOD} & \cmd{255} & Период выборки фильтра в тактах IPBus (0..255) \\
+\cmd{ENC\_HYSTERESIS} & \cmd{2L} тиков & Направленный гистерезис (подавляет дребезг $\pm 1$~тик) \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{\color{accent}Микрошаг и питание драйверов}} \\
+\cmd{PRISM\_MS\_MULTIPLIER} & \cmd{16L} & Множитель шагов призмы в режиме \cmd{MS=1} (1/16) \\
+\cmd{MOTOR\_IDLE\_DISABLE\_MS} & \cmd{200UL} мс & Задержка снятия \cmd{EN} после остановки (\cmd{0}~--- сразу) \\
+\cmd{DRIVER\_WAKEUP\_US} & \cmd{5U} мкс & Пауза после включения \cmd{EN} перед первым \cmd{STEP} \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{\color{accent}Скорости и ускорения по умолчанию}} \\
+\cmd{PRISM\_DEFAULT\_SPEED / ACCEL} & \cmd{1000} / \cmd{5000} & Призма: шаг/с и шаг/с\textsuperscript{2} \\
+\cmd{MATRIX\_X\_DEFAULT\_SPEED / ACCEL} & \cmd{500} / \cmd{5000} & Матрица X: шаг/с и шаг/с\textsuperscript{2} \\
+\cmd{MATRIX\_Y\_DEFAULT\_SPEED / ACCEL} & \cmd{500} / \cmd{5000} & Матрица Y: шаг/с и шаг/с\textsuperscript{2} \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{\color{accent}Автоотъезд от концевых выключателей}} \\
+\cmd{LIMIT\_BACKOFF\_SPEED} & \cmd{500.0f} шаг/с & Скорость автоотъезда призмы от \cmd{MIN}/\cmd{MAX} \\
+\cmd{LIMIT\_BACKOFF\_TIMEOUT\_MS} & \cmd{5000UL} мс & Таймаут каждого этапа автоотъезда \\
+\cmd{LIMIT\_BACKOFF\_CLEAR\_MS} & \cmd{50UL} мс & Время устойчивого \cmd{HIGH} (антидребезг) \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{\color{accent}Поиск нуля призмы (\cmd{HOME})}} \\
+\cmd{HOMING\_APPROACH\_SPEED} & \cmd{-1500.0f} шаг/с & Скорость поиска концевика \cmd{MIN} \\
+\cmd{HOMING\_APPROACH\_TIMEOUT\_MS} & \cmd{60000UL} мс & Таймаут подхода к концевику \cmd{MIN} \\
+\cmd{HOMING\_FINE\_SPEED} & \cmd{500.0f} шаг/с & Скорость точного доезда в режиме \cmd{1/16} \\
+\cmd{HOMING\_FINE\_TIMEOUT\_MS} & \cmd{3000UL} мс & Таймаут точного доезда по энкодеру \\
+\cmd{HOMING\_TARGET\_ENC\_POS} & \cmd{1L} тик & Целевая позиция энкодера до финального обнуления \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{\color{accent}Позиционирование призмы по энкодеру (\cmd{SETPE} / \cmd{MOVPE})}} \\
+\cmd{PRISM\_ENC\_FINE\_ZONE} & \cmd{1L} тик & Зона автоперехода на микрошаг \cmd{1/16} у цели \\
+\cmd{PRISM\_ENC\_FINE\_SPEED} & \cmd{500.0f} шаг/с & Предел скорости в зоне точного доезда \\
+\cmd{PRISM\_ENC\_STALL\_TIMEOUT\_MS} & \cmd{2000UL} мс & Таймаут отсутствия изменения энкодера при движении \\
+\midrule
+\multicolumn{3}{@{}l}{\textit{\color{accent}Пределы хода и поиск нуля матрицы (\cmd{HOMEM})}} \\
+\cmd{MATRIX\_POS\_MIN / MATRIX\_POS\_MAX} & \cmd{0L} / \cmd{7400L} & Программные пределы перемещения (шаги) \\
+\cmd{MATRIX\_HOMING\_APPROACH\_SPEED} & \cmd{-2000.0f} шаг/с & Скорость поиска \cmd{MATRIX\_MIN} (в минус) \\
+\cmd{MATRIX\_HOMING\_APPROACH\_TIMEOUT\_MS} & \cmd{15000UL} мс & Таймаут подхода к \cmd{MATRIX\_MIN} \\
+\cmd{MATRIX\_LIMIT\_BACKOFF\_SPEED} & \cmd{1000.0f} шаг/с & Скорость отъезда от \cmd{MATRIX\_MIN} (в плюс) \\
+\cmd{MATRIX\_LIMIT\_BACKOFF\_STEPS} & \cmd{500L} шагов & Доп.\ отъезд после размыкания концевика \\
+\bottomrule
+\end{tabularx}
+\caption{Основные параметры конфигурации в \cmd{board/include/motors.h}.}
+\end{table}
+
+% ==========================================================================
+\section{Алгоритмы работы подсистем}
+
+\begin{itemize}\raggedright
+    \item \textbf{Главный цикл и \cmd{serial\_poll()}}: в \cmd{loop()} опрашивается отфильтрованный энкодер (при изменении отправляется \cmd{POS: <тики>}), затем вызываются \cmd{serial\_poll()} и \cmd{motor\_update()}. Входной буфер команды~--- \cmd{128}~байт; переполненные строки отбрасываются до \cmd{CR/LF} с ошибкой \cmd{**Error**: Command too long!}. Перед разбором строка копируется в локальный буфер, поэтому вложенный вызов \cmd{serial\_poll()} внутри \cmd{HOME}/\cmd{HOMEM} (для приёма \cmd{STOP}) не перезаписывает текущую команду.
+
+    \item \textbf{Автоотключение драйверов (\cmd{EN})}: каждая ось имеет независимую структуру \cmd{DriverPowerState}. При появлении задачи движения выставляется \cmd{EN=LOW} с паузой \cmd{5}~мкс (\cmd{DRIVER\_WAKEUP\_US}). После остановки оси драйвер обесточивается через \cmd{200}~мс (\cmd{MOTOR\_IDLE\_DISABLE\_MS}), что устраняет гул и нагрев обмоток на удержании (в том числе после остановки на микрошаге \cmd{MS=1}).
+
+    \item \textbf{Фильтрация энкодера призмы}: помимо аппаратного фильтра \cmd{QuadEncoder} (\cmd{filterCount=7}, \cmd{filterSamplePeriod=255}), в \cmd{motor\_get\_encoder()} работает направленный гистерезис (\cmd{ENC\_HYSTERESIS=2}): движение в прежнем направлении пропускается сразу, а разворот принимается только при смещении не менее 2~тиков. Это подавляет дребезг $\pm 1$~тик на границе отсчёта.
+
+    \item \textbf{Масштабирование микрошага призмы (\cmd{MS})}: внешний интерфейс (\cmd{SETP}, \cmd{MOVP}, \cmd{POS?}, \cmd{READ?}) всегда оперирует пользовательскими шагами. При переключении \cmd{MS} (\cmd{0}~$\leftrightarrow$~\cmd{1}) в \cmd{motor\_set\_ms()} внутренние \cmd{currentPosition} и \cmd{targetPosition} умножаются или делятся с математическим округлением на \cmd{16}.
+
+    \item \textbf{Концевики и неблокирующий автоотъезд}: цикл \cmd{motor\_update()} разделён на независимые функции \cmd{update\_prism()} и \cmd{update\_matrix()}, поэтому отъезд одной подсистемы не блокирует другую. Антидребезг размыкания~--- устойчивый \cmd{HIGH} в течение \cmd{50}~мс (\cmd{switch\_released\_stable()}).
+    \begin{itemize}
+        \item \emph{Призма}: при \cmd{RUN 1} отъезжает от сработавшего концевика со скоростью \cmd{500}~шаг/с до устойчивого размыкания. При штатном завершении \cmd{run\_flag} сохраняется прежним. Если замкнуты оба концевика или истёк таймаут~\cmd{5000}~мс, выполняется \cmd{motor\_stop()}.
+        \item \emph{Матрица}: двухэтапный отъезд~--- сначала движение в \cmd{+} (\cmd{1000}~шаг/с) до устойчивого размыкания \cmd{MATRIX\_MIN}, затем доезд ещё \cmd{+500}~шагов на постоянной скорости (\cmd{runSpeedToPosition()}) с сохранением и восстановлением прежних \cmd{maxSpeed}. Повторное нажатие на этапе доезда перезапускает отъезд с первого этапа. При штатном завершении \cmd{run\_flag} также сохраняется.
+    \end{itemize}
+
+    \item \textbf{Поиск нуля призмы (\cmd{HOME}, 4 этапа)}: (1)~быстрый подход к \cmd{MIN} на крупном шаге (\cmd{-1500}~шаг/с, таймаут~60~с); (2)~отъезд от \cmd{MIN} (\cmd{+500}~шаг/с) до устойчивого размыкания; (3)~промежуточное обнуление и медленный доезд в режиме \cmd{1/16} (\cmd{500}~шаг/с, таймаут~3~с) до \cmd{HOMING\_TARGET\_ENC\_POS=1}~тик; (4)~финальное обнуление шагов и энкодера и восстановление исходного \cmd{MS}.
+
+    \item \textbf{Поиск нуля матрицы (\cmd{HOMEM}, 3 этапа)}: (1)~подход к \cmd{MATRIX\_MIN} в отрицательном направлении (\cmd{-2000}~шаг/с, таймаут~15~с; \cmd{DIR} инвертирован); (2)~отъезд в плюс (\cmd{+1000}~шаг/с) до устойчивого размыкания; (3)~доезд ещё \cmd{+500}~шагов и обнуление координат \cmd{X} и \cmd{Y}. Во время \cmd{HOME} и \cmd{HOMEM} работает опрос \cmd{serial\_poll()} для прерывания по команде \cmd{STOP}.
+
+    \item \textbf{Позиционирование призмы по энкодеру (\cmd{SETPE}/\cmd{MOVPE})}: неблокирующий контур\newline \cmd{update\_prism\_encoder\_move()} работает по сырым тикам \cmd{prismEncoder.read()}. При \cmd{|err| <= 1}~тик автоматически запоминается текущий \cmd{MS}, включается микрошаг \cmd{1/16}, а скорость ограничивается \cmd{<= 500}~шаг/с. При достижении цели, таймауте заклинивания (\cmd{2000}~мс) или любой отмене (\cmd{STOP}, концевик, \cmd{SETP}/\cmd{MOVP}, \cmd{ZEROP}) движение прекращается и исходный \cmd{MS} восстанавливается.
+
+    \item \textbf{Ограничение хода матрицы}: команды \cmd{SETM} и \cmd{MOVM} (а также внутренние ветки \cmd{STP\_X}, \cmd{STP\_Y}) рассчитывают цель в \cmd{int64\_t} и обрезают её диапазоном \cmd{0..7400}~шагов (\cmd{clamp\_matrix\_pos()}), выводя уведомление при срабатывании ограничения.
+\end{itemize}
+
+% ==========================================================================
+\section{Протокол обмена по Serial}
+
+Параметры порта: \textbf{115200~бод, 8N1}. Команды регистрозависимы; разделитель~--- \cmd{\textbackslash n} или \cmd{\textbackslash r\textbackslash n}. Формат: \cmd{<КОМАНДА> [АРГУМЕНТ]}. Целые аргументы разбираются через \cmd{strtol} (основание~10); лишние символы отклоняются ошибкой \cmd{**Error**: Invalid argument!}.
+
+{\footnotesize
+\renewcommand{\arraystretch}{1.08}
+\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{} L{15mm} L{15mm} L{71mm} L{65mm} @{}}
+\toprule
+\textbf{Команда} & \textbf{Аргумент} & \textbf{Ответ} & \textbf{Описание} \\
+\midrule
+\endfirsthead
+\toprule
+\textbf{Команда} & \textbf{Аргумент} & \textbf{Ответ} & \textbf{Описание} \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+\cmd{*IDN?} & --- & \cmd{Lab\_ust\_Spectrometer interface v. 1.0 (C) 2026} & Идентификатор платы \\
+\cmd{READ?} & --- & \cmd{P=.. (ENC=.., spd=..), X=.. (spd=..), Y=.. (spd=..), RUN=.., SW\_MIN=.., SW\_MAX=.., SW\_MAT=..} & Полный снимок состояния осей, скоростей, \cmd{RUN} и всех концевиков \\
+\cmd{INIT} & --- & \cmd{Motors initialized.} & Повторная инициализация осей, пинов и энкодера \\
+\cmd{POS?} & --- & \cmd{PRISM ENC: <e>, STEP: <s>, TARGET: <t>} & Текущая и целевая позиция призмы \\
+\cmd{SETP} & \cmd{<шаги>} & \cmd{Set Prism target = <v>} & Абсолютная цель призмы (шаги) \\
+\cmd{SETPE} & \cmd{<тики>} & \cmd{Set Prism encoder target = <v>} & Абсолютная цель призмы по энкодеру \\
+\cmd{SETM} & \cmd{<шаги>} & \cmd{Set Matrix(X+Y) target = <v>} & Абсолютная цель матрицы X и Y (0..7400) \\
+\cmd{MOVP} & \cmd{<дельта>} & \cmd{Move Prism delta = <v>} & Относительное смещение призмы (шаги) \\
+\cmd{MOVPE} & \cmd{<дельта>} & \cmd{Move Prism encoder delta = <v>} & Относительное смещение призмы по энкодеру \\
+\cmd{MOVM} & \cmd{<дельта>} & \cmd{Move Matrix(X+Y) delta = <v>} & Относительное смещение матрицы X и Y (0..7400) \\
+\cmd{ZEROP} & --- & \cmd{Zero Prism position} & Обнуление координат и энкодера призмы \\
+\cmd{ZEROM} & --- & \cmd{Zero Matrix(X+Y) position} & Обнуление координат матрицы X и Y \\
+\cmd{SPEEDP} & \cmd{<шаг/с>} & \cmd{Set Prism max speed = <v>} & Макс.\ скорость призмы (\cmd{> 0}) \\
+\cmd{SPEEDM} & \cmd{<шаг/с>} & \cmd{Set Matrix(X+Y) max speed = <v>} & Макс.\ скорость матрицы X и Y (\cmd{> 0}) \\
+\cmd{ACCELP} & \cmd{<шаг/с\textsuperscript{2}>} & \cmd{Set Prism accel = <v>} & Ускорение призмы (\cmd{> 0}) \\
+\cmd{ACCELM} & \cmd{<шаг/с\textsuperscript{2}>} & \cmd{Set Matrix(X+Y) accel = <v>} & Ускорение матрицы X и Y (\cmd{> 0}) \\
+\cmd{RUN} & \cmd{0} / \cmd{1} & \cmd{Run: <0|1>} & Выключить или разрешить работу драйверов \\
+\cmd{STOP} & --- & \cmd{All motors stopped.} & Аварийная остановка всех осей со сбросом целей \\
+\cmd{MS} & \cmd{0} / \cmd{1} & \cmd{Prism MS = <0|1>} & Микрошаг призмы (\cmd{0}~--- крупный, \cmd{1}~--- 1/16) \\
+\cmd{SW?} & --- & \cmd{SW\_MIN=<0|1>, SW\_MAX=<0|1>, SW\_MAT=<0|1>} & Состояние концевиков (\cmd{0}~--- нажат, \cmd{1}~--- отпущен) \\
+\cmd{HOME} & --- & \cmd{Homing prism...} $\to$ \cmd{Prism homing complete.} & Поиск нуля призмы (\cmd{stopped} / \cmd{ERROR: ... timeout.}) \\
+\cmd{HOMEM} & --- & \cmd{Homing matrix...} $\to$ \cmd{Matrix homing complete.} & Поиск нуля матрицы (\cmd{stopped} / \cmd{ERROR: ... timeout.}) \\
+\cmd{PING} & --- & \cmd{ping} & Проверка связи \\
+\cmd{HELP} & \cmd{[ком.]} & Список команд или справка по одной команде & Справка по протоколу \\
+\caption{Полный перечень команд Serial (24 команды, \cmd{board/src/cmd.cpp}).}
+\end{longtable}
+}
+
+\vspace{-4pt}
+\textbf{Асинхронные сообщения и ошибки:}
+\begin{itemize}\raggedright
+    \item \cmd{POS: <тики>}~--- потоковая телеметрия при изменении отфильтрованного положения энкодера.
+    \item \cmd{Prism reached target: STEP=<s>, ENC=<e>}~--- завершение перемещения призмы (по шагам или энкодеру).
+    \item \cmd{Matrix(X+Y) reached target: X=<x>, Y=<y>}~--- завершение движения матрицы\newline (для одиночных осей: \cmd{MatrixX} / \cmd{MatrixY}).
+    \item \cmd{Matrix target clamped to range 0..7400: X=<x>, Y=<y>}~--- обрезка цели по пределам матрицы.
+    \item \cmd{Limit switch <MIN|MAX|MATRIX\_MIN> triggered!} (с \cmd{Backing off...} при \cmd{RUN 1}) и \cmd{Backoff from limit switch <...> complete.}~--- события концевых выключателей.
+    \item \cmd{ERROR: ...}~--- авария (оба концевика призмы, противоположный концевик при отъезде, таймаут отъезда или заклинивания энкодера).
+    \item \cmd{**Error**: ...} / \cmd{Unknown command: ...}~--- ошибки разбора аргументов, переполнения буфера или неизвестного имени команды.
+\end{itemize}
+
+\textbf{Совместимость с десктопным приложением}: модуль \cmd{app/board\_protocol.py} разбирает ответ \cmd{READ?} как с новым полем \cmd{SW\_MAT}, так и без него.
+
+% ==========================================================================
+\section{Сборка, прошивка и пример сеанса}
+
+\textbf{Сборка и загрузка} (из каталога \cmd{board/}):
+\codeblock{pio run \ \ \ \ \ \ \ \ \ \ \ \ \ \ \# сборка прошивки (.pio/build/teensy41/firmware.hex)\\
+pio run -t upload \ \ \ \ \# сборка и прошивка Teensy 4.1 через teensy-cli\\
+pio run -t clean \ \ \ \ \ \# очистка артефактов сборки}
+
+\textbf{Пример последовательности команд Serial:}
+\codeblock{> *IDN? \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \# Lab\_ust\_Spectrometer interface v. 1.0 (C) 2026\\
+> HOME \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \# поиск нуля призмы (по концевику MIN и энкодеру)\\
+> HOMEM \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \# поиск нуля матрицы (в минус, затем отъезд +500 шагов)\\
+> SPEEDP 1500 \ \ \ \ \ \ \ \ \ \# макс. скорость призмы 1500 шаг/с\\
+> SETPE 200 \ \ \ \ \ \ \ \ \ \ \ \# точный переход призмы к 200-му тику энкодера\\
+> SETM 1200 \ \ \ \ \ \ \ \ \ \ \ \# перемещение матрицы в позицию 1200 (в пределах 0..7400)\\
+> READ? \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \# запрос полного состояния осей и концевиков\\
+> STOP \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \ \# аварийная остановка и отключение драйверов}
+
+\end{document}
