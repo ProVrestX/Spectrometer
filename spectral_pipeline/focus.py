@@ -1,4 +1,9 @@
-"""Calibration of the focus motor against the scan motor."""
+"""Калибровка позиции фокуса матрицы в зависимости от положения призмы.
+
+Аппроксимирует замеры из `positions.json` (или старых таблиц CSV) полиномом
+степени не выше `MAX_FOCUS_DEGREE`. При чтении также поддерживается прежний
+кусочно-линейный формат модели фокуса.
+"""
 
 import csv
 import json
@@ -11,6 +16,7 @@ MAX_FOCUS_DEGREE = 3
 
 
 def _read_focus_csv(path):
+    """Читает старую таблицу CSV с колонками `scan_position,focus_position`."""
     with path.open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
         if not {"scan_position", "focus_position"}.issubset(reader.fieldnames or ()):
@@ -22,6 +28,7 @@ def _read_focus_csv(path):
 
 
 def _read_focus_positions(path):
+    """Извлекает пары `(actual_encoder_ticks, matrix_steps)` из манифеста `positions.json`."""
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     samples = {}
     try:
@@ -40,7 +47,7 @@ def _read_focus_positions(path):
 
 
 def fit_focus(samples_path):
-    """Fit a smooth polynomial focus curve from one or more scan manifests or CSV tables."""
+    """Строит полиномиальную модель фокуса по одному или нескольким файлам замеров."""
     paths = [Path(samples_path)] if isinstance(samples_path, (str, Path)) else [Path(p) for p in samples_path]
     if not paths:
         return None
@@ -63,6 +70,7 @@ def fit_focus(samples_path):
     if not np.all(np.isfinite([x, y])) or np.any(np.diff(x) <= 0):
         raise ValueError("Focus samples must be finite with unique scan positions")
     degree = min(MAX_FOCUS_DEGREE, len(x) - 1)
+    # Нормируем координату к [-1, 1] для численной устойчивости коэффициентов полинома.
     p_min, p_max = float(x[0]), float(x[-1])
     origin = 0.5 * (p_min + p_max)
     scale = 0.5 * (p_max - p_min)
@@ -82,7 +90,7 @@ def fit_focus(samples_path):
 
 
 def focus_position(scan_position, calibration, *, extrapolate=False):
-    """Evaluate the focus motor setting for a scan motor position p."""
+    """Вычисляет целевое положение матрицы для позиции призмы `scan_position`."""
     model = calibration.get("focus")
     if model is None:
         raise ValueError("Focus is uncalibrated. Rebuild with --focus-samples.")
@@ -95,6 +103,7 @@ def focus_position(scan_position, calibration, *, extrapolate=False):
         t = (x - model["polynomial_origin"]) / model["polynomial_scale"]
         result = np.polynomial.polynomial.polyval(t, model["coefficients_steps_ascending"])
         return float(result) if x.ndim == 0 else result
+    # Поддержка прежней кусочно-линейной схемы калибровки фокуса.
     knots = model["scan_positions"]
     if not extrapolate and np.any((x < knots[0]) | (x > knots[-1])):
         raise ValueError("Outside the measured focus range. Use --extrapolate to estimate.")

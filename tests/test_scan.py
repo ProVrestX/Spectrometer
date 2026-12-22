@@ -119,9 +119,9 @@ class ScanTests(unittest.TestCase):
     def test_measurement_saves_sum_rgb16_at_each_stop(self):
         self.start_scan(12, 6, 4, frames_per_position=2, measurement=True)
         for target in (12, 8, 6):
-            self.camera.frame((255, 255, 255))  # Motion frames are ignored.
+            self.camera.frame((255, 255, 255))  # Кадры во время движения игнорируются.
             self.reach(target, target)
-            self.camera.frame((0, 0, 0))  # The first queued frame is discarded.
+            self.camera.frame((0, 0, 0))  # Первый кадр из буфера отбрасывается.
             self.camera.frame((1, 42, 255))
             self.camera.frame((2, 43, 255))
             self.flush_write()
@@ -136,7 +136,7 @@ class ScanTests(unittest.TestCase):
         self.assertEqual([row["actual_encoder_ticks"] for row in records], [12, 8, 6])
         self.assertEqual([row["file"] for row in records], ["1.png", "2.png", "3.png"])
         png = (folder / "1.png").read_bytes()
-        self.assertEqual(png[24:26], b"\x10\x02")  # 16-bit RGB PNG.
+        self.assertEqual(png[24:26], b"\x10\x02")  # 16-битный RGB PNG.
         length = struct.unpack_from(">I", png, 33)[0]
         self.assertEqual(png[37:41], b"IDAT")
         raw_pixels = zlib.decompress(png[41:41 + length])

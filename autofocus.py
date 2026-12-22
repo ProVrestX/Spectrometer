@@ -1,4 +1,10 @@
-"""Подбор резкости по видео с перемещением матрицы."""
+"""Подбор резкости спектра по видеопотоку с перемещением матрицы.
+
+Последовательность работы `AutofocusController`:
+`STOP -> HOMEM -> RUN 1 -> обход точек FocusSearch -> возврат в лучшую позицию -> RUN 0`.
+На каждой точке матрица ждёт подтверждения команды `SETM` и события достижения
+позиции, выдерживает паузу успокоения и оценивает медиану резкости по трём кадрам.
+"""
 
 import math
 from statistics import median
@@ -21,7 +27,14 @@ _FRAME_TIMEOUT_MS = 5000
 
 
 def focus_score(image: QImage) -> float | None:
-    """Measure sharp structure relative to brightness in the central image area."""
+    """Вычисляет относительную резкость в центральной области кадра (или `None`, если линии нет).
+
+    Алгоритм:
+    1. Уменьшение до 640×480 в оттенках серого и вырезка центра (по 10% отступы).
+    2. Отсечка пустых/равномерных кадров по контрасту (p99.9 - p10 < 8).
+    3. Сглаживание 2×2 против одиночного шума, затем квадрат лапласиана,
+       нормированный на среднюю яркость.
+    """
     gray = image.scaled(
         640, 480, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
     ).convertToFormat(QImage.Format.Format_Grayscale8)
@@ -35,7 +48,7 @@ def focus_score(image: QImage) -> float | None:
     if float(np.percentile(roi, 99.9) - np.percentile(roi, 10)) < 8.0:
         return None
 
-    # A short blur keeps isolated sensor noise from becoming the sharpest feature.
+    # Короткое усреднение 2×2 не даёт единичным шумным пикселям завышать оценку резкости.
     smooth = (roi[:-1, :-1] + roi[1:, :-1] + roi[:-1, 1:] + roi[1:, 1:]) / 4.0
     center = smooth[1:-1, 1:-1]
     laplacian = (
@@ -45,6 +58,7 @@ def focus_score(image: QImage) -> float | None:
 
 
 class AutofocusController(QObject):
+    """Автомат состояний, управляющий одиночным поиском фокуса матрицы."""
     active_changed = Signal(bool)
     board_status_changed = Signal(str)
     camera_status_changed = Signal(str)
@@ -105,6 +119,7 @@ class AutofocusController(QObject):
         )
 
     def start(self, minimum: int, maximum: int, step: int) -> bool:
+        """Запускает поиск фокуса в диапазоне `minimum..maximum` с начальным шагом `step`."""
         if self.active or self._board.connection != "connected" or self._board.activity != "idle":
             return False
         if not (MATRIX_MIN <= minimum < maximum <= MATRIX_MAX and step >= 1):
@@ -209,6 +224,7 @@ class AutofocusController(QObject):
             self._check_target()
 
     def _check_target(self) -> None:
+        """Переходит к паузе успокоения (или завершению) после квитанции SETM и достижения цели."""
         if not (self._acknowledged and self._reached):
             return
         self._current = self._target

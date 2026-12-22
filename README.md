@@ -60,6 +60,27 @@ py -3.12 -m venv .venv
 
 Актуальная прошивка обрабатывает `STOP` во время `HOME` и `HOMEM`. Приложение ждёт подтверждения от платы. Для шагов, скорости и ускорения используйте диапазоны, проверенные для механики стенда.
 
+## Структура кода
+
+| Файл | Назначение |
+|---|---|
+| `main.py` | Точка входа Qt-приложения (`MainWindow`) |
+| `main_window.py` | Главное окно, ручное управление, виджеты автоматики, пересчёт `WavelengthCalibration` |
+| `board_protocol.py` | Текстовый протокол Teensy: кодирование команд, разбор ответов, сборка строк `LineFramer` |
+| `board_serial.py` | Событийная работа с COM-портом (`*IDN? -> INIT -> POS? -> READ?`, таймауты, приоритетный `STOP`) |
+| `camera.py` | Камера через Qt Multimedia: выбор `YUYV`, видеопоток, снимки и фиксация ББ |
+| `camera_settings.py` | Фиксация ББ через V4L2 (Linux) и CLI-утилита прямой настройки по USB через `libuvc` |
+| `camera_white_balance_windows.py` | Фиксация ручного ББ на Windows через Kernel Streaming (`DeviceIoControl`) |
+| `focus_search.py` | Алгоритм многошагового поиска максимума резкости с ранней остановкой |
+| `autofocus.py` | Контроллер одиночного автофокуса матрицы и метрика резкости `focus_score` |
+| `calibration.py` | Контроллер проходов: калибровка, автокалибровка с фокусом и измерение спектра (`sum_rgb_uint16`) |
+| `spectrum_view.py` | Вкладка «Спектр»: фоновая обработка серий и сборка калибровки через `ThreadPoolExecutor` |
+| `sum_photos.py` | CLI-утилита стекинга папки изображений (`sum`, `mean`, `normalize`, `sum16`) с вычитанием фона |
+| `spectral_pipeline/frames.py` | Чтение папок и ZIP-архивов серий, `positions.json` и 8/16-битных PNG без потерь |
+| `spectral_pipeline/focus.py` | Аппроксимация и вычисление кривой фокуса матрицы по позиции призмы |
+| `spectral_pipeline/calibrate.py` | Сопоставление линий Ne/Hg, оценка масштаба и наклона, сшивка панорам и модель λ(q) |
+| `spectral_pipeline/spectrum.py` | Сборка спектра, робастный поиск/группировка пиков, сохранение `spectrum.png` и `spectrum.csv` |
+
 ## Проверка
 
 ```powershell

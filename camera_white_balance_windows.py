@@ -1,4 +1,4 @@
-"""Lock white balance on the capture device selected by Qt on Windows."""
+"""Фиксация ручного баланса белого на выбранной камере в Windows через Media Foundation / KS."""
 
 import ctypes
 from ctypes import wintypes
@@ -14,7 +14,7 @@ _KSPROPERTY_TYPE_GET = 1
 _KSPROPERTY_TYPE_SET = 2
 _VIDEOPROCAMP_AUTO = 1
 _VIDEOPROCAMP_MANUAL = 2
-# KSPROPERTY_VIDEOPROCAMP_S, including the 8-byte alignment of KSPROPERTY.
+# Структура KSPROPERTY_VIDEOPROCAMP_S с учётом 8-байтового выравнивания KSPROPERTY.
 _REQUEST = Struct("<16sIIiII4x")
 
 _GENERIC_READ_WRITE = 0xC0000000
@@ -29,7 +29,7 @@ _DEVICE_PATH = re.compile(
 
 
 def lock_white_balance(device_id: bytes, temperature: int) -> int:
-    """Set manual mode using the Media Foundation device path and read it back."""
+    """Включает ручной режим ББ по пути устройства Windows и проверяет применённую температуру."""
     path = device_id.decode("utf-8")
     if not _DEVICE_PATH.fullmatch(path):
         raise ValueError("Камера не предоставила Windows-путь для управления балансом белого.")
@@ -68,10 +68,10 @@ def lock_white_balance(device_id: bytes, temperature: int) -> int:
 
 
 def _white_balance_request(kernel, handle, operation: int, temperature: int = 0, flags: int = 0) -> tuple[int, int]:
+    """Отправляет один KSPROPERTY-запрос GET или SET к драйверу видеоустройства."""
     request = _REQUEST.pack(_VIDEOPROCAMP_GUID, _WHITEBALANCE_PROPERTY, operation, temperature, flags, 0)
     buffer = ctypes.create_string_buffer(request, _REQUEST.size)
     returned = wintypes.DWORD()
-    # KS receives the property descriptor as input and the complete property value as output.
     if not kernel.DeviceIoControl(
         handle, _IOCTL_KS_PROPERTY, buffer, _REQUEST.size, buffer, _REQUEST.size, ctypes.byref(returned), None,
     ):

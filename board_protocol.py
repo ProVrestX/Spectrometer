@@ -1,4 +1,10 @@
-"""Text protocol shared by the desktop application and the Teensy firmware."""
+"""Текстовый протокол обмена между настольным приложением и прошивкой Teensy.
+
+Модуль определяет:
+- допустимые команды и проверку их аргументов (`encode_command`);
+- разбор строк-ответов платы в типизированные сообщения (`parse_line`);
+- сборку полных строк из произвольных фрагментов потока (`LineFramer`).
+"""
 
 import re
 from dataclasses import dataclass
@@ -11,6 +17,7 @@ MAX_MOVE_DELTA = LONG_MAX // 16
 
 # --- Команды ---
 
+# Команды без аргументов и допустимые целочисленные диапазоны для остальных команд.
 _NO_ARGUMENT = {"*IDN?", "POS?", "READ?", "HOME", "HOMEM", "STOP", "INIT"}
 _ARGUMENT_LIMITS = {
     "MOVP": (-MAX_MOVE_DELTA, MAX_MOVE_DELTA),
@@ -29,6 +36,7 @@ _ARGUMENT_LIMITS = {
 
 @dataclass(frozen=True)
 class Position:
+    """Позиция призмы: показание энкодера и (из ответа POS?) шаги и цель."""
     encoder: int
     step: int | None = None
     target: int | None = None
@@ -36,6 +44,7 @@ class Position:
 
 @dataclass(frozen=True)
 class BoardState:
+    """Снимок состояния осей, драйверов и концевиков из ответа READ?."""
     prism_steps: int
     encoder: int
     prism_speed: float
@@ -51,12 +60,14 @@ class BoardState:
 
 @dataclass(frozen=True)
 class Message:
+    """Разобранная строка ответа платы с исходным текстом для журнала."""
     kind: str
     text: str
     value: int | Position | BoardState | tuple[int, int] | None = None
 
 
 def encode_command(command: str, value: int | None = None) -> bytes:
+    """Проверяет команду и аргумент, возвращая ASCII-строку с переводом строки."""
     if command in _NO_ARGUMENT:
         if value is not None:
             raise ValueError(f"Команда {command} не принимает аргумент.")
@@ -73,6 +84,7 @@ def encode_command(command: str, value: int | None = None) -> bytes:
 
 # --- Разбор ответов платы ---
 
+# Регулярные выражения для числовых и составных ответов платы.
 _INTEGER = r"-?[0-9]{1,10}"
 _SPEED = r"[0-9]{1,12}\.[0-9]"
 _POSITION = re.compile(rf"PRISM ENC: ({_INTEGER}), STEP: ({_INTEGER}), TARGET: ({_INTEGER})")
@@ -131,8 +143,9 @@ _EXACT_LINES = {
 
 
 def parse_line(line: str) -> Message:
-    """Interpret one complete line while retaining the text for the log."""
+    """Преобразует одну полную строку от платы в сообщение, сохраняя исходный текст."""
     text = line.rstrip("\r\n")
+    # Сначала проверяем фиксированные строки (статусы, ошибки концевиков, окончание HOME).
     kind = _EXACT_LINES.get(text)
     if kind is not None:
         return Message(kind, text)
@@ -170,7 +183,7 @@ def parse_line(line: str) -> Message:
 # --- Сборка строк из потока байт ---
 
 class LineFramer:
-    """Assemble complete CR/LF delimited lines across arbitrary serial reads."""
+    """Собирает полные строки по разделителям CR/LF из произвольных порций байт."""
 
     def __init__(self):
         self._buffer = bytearray()
@@ -178,14 +191,16 @@ class LineFramer:
         self.dropped_lines = 0
 
     def feed(self, data: bytes) -> list[str]:
+        """Добавляет очередную порцию байт и возвращает список завершённых строк."""
         lines = []
         for byte in data:
-            if byte in (10, 13):
+            if byte in (10, 13):  # LF или CR завершают текущую строку.
                 if self._buffer:
                     lines.append(self._buffer.decode("ascii", errors="replace"))
                     self._buffer.clear()
                 self._discarding = False
             elif not self._discarding:
+                # Ограничиваем буфер 4096 байтами, чтобы повреждённый поток не переполнил память.
                 if len(self._buffer) == 4096:
                     self._buffer.clear()
                     self._discarding = True

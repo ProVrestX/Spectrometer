@@ -1,4 +1,11 @@
-"""Настройка UVC-камеры напрямую по USB через libuvc (минуя V4L2-блокировки uvcvideo)."""
+"""Настройки UVC-камеры: фиксация баланса белого и прямая настройка по USB.
+
+Модуль решает две задачи:
+1. `lock_v4l2_white_balance` — отключает авто-ББ и фиксирует температуру через V4L2
+   прямо во время потоковой съёмки в GUI на Linux.
+2. CLI-утилита (`python3 camera_settings.py`) — записывает и читает параметры камеры
+   напрямую по USB через `libuvc`, минуя блокировки драйвера `uvcvideo`.
+"""
 
 from __future__ import annotations
 
@@ -19,7 +26,7 @@ PRODUCT_ID = 0x0103
 SERIAL_NUMBER: str | None = None
 
 # Этап 1: отключение автоматики и разблокировка ручных настроек (UVC 1.1)
-AE_MODE = 2                       # 1=Manual, 2=Auto, 4=Shutter Priority, 8=Aperture Priority
+AE_MODE = 2                       # 1=ручной, 2=авто, 4=приоритет выдержки, 8=приоритет диафрагмы
 AE_PRIORITY = 0                   # 0=фиксированный FPS, 1=динамический FPS
 WHITE_BALANCE_TEMPERATURE_AUTO = 0  # 0=ручной ББ, 1=авто
 POWER_LINE_FREQUENCY = 1          # 0=выкл, 1=50 Гц, 2=60 Гц
@@ -33,22 +40,6 @@ CONTRAST = 128                    # 1..255
 SATURATION = 128                  # 1..255
 GAMMA = 128                       # 1..255
 SHARPNESS = 1                     # 1..255 (1 — без искусственной резкости)
-
-# # Этап 1: отключение автоматики и разблокировка ручных настроек (UVC 1.1)
-# AE_MODE = 2                       # 1=Manual, 2=Auto, 4=Shutter Priority, 8=Aperture Priority
-# AE_PRIORITY = 1                   # 0=фиксированный FPS, 1=динамический FPS
-# WHITE_BALANCE_TEMPERATURE_AUTO = 0  # 0=ручной ББ, 1=авто
-# POWER_LINE_FREQUENCY = 1          # 0=выкл, 1=50 Гц, 2=60 Гц
-
-# # Этап 2: выдержка, фиксированный ББ и минимум постобработки
-# EXPOSURE_ABS = 5                # 5..2500 (~0.1 мс/ед.; 500 ≈ 50 мс)
-# WHITE_BALANCE_TEMPERATURE = 4650  # 2800..6500 К
-# GAIN = 50                          # 1..100 (1 — минимальный шум при стекинге)
-# BRIGHTNESS = 128                  # 1..255
-# CONTRAST = 128                    # 1..255
-# SATURATION = 128                  # 1..255
-# GAMMA = 128                       # 1..255
-# SHARPNESS = 128                     # 1..255 (1 — без искусственной резкости)
 
 RAW_CONTROLS: tuple[tuple[str, int], ...] = (
     ("ae_mode", AE_MODE),
@@ -111,18 +102,20 @@ _VIDIOC_S_CTRL = 0xC008561C
 
 
 def lock_v4l2_white_balance(device_id: bytes, temperature: int) -> int:
-    """Set and verify white balance while the selected V4L2 camera streams."""
+    """Отключает авто-ББ, задаёт температуру через V4L2 ioctl и перечитывает оба значения."""
     import fcntl
 
     fd = os.open(device_id, os.O_RDWR | os.O_NONBLOCK)
     try:
         def control(request: int, control_id: int, value: int = 0) -> int:
+            # Структура v4l2_control состоит из двух 32-битных полей: id и value.
             data = array("i", [control_id, value])
             fcntl.ioctl(fd, request, data, True)
             return data[1]
 
         auto = _V4L2_CID_AUTO_WHITE_BALANCE
         kelvin = _V4L2_CID_WHITE_BALANCE_TEMPERATURE
+        # Сначала выключаем авторежим — иначе драйвер не даст изменить температуру.
         if control(_VIDIOC_G_CTRL, auto) != 0:
             control(_VIDIOC_S_CTRL, auto, 0)
         if control(_VIDIOC_G_CTRL, auto) != 0:
@@ -139,6 +132,7 @@ def lock_v4l2_white_balance(device_id: bytes, temperature: int) -> int:
 
 @dataclass(frozen=True)
 class ApplyResult:
+    """Итог применения списка настроек через libuvc: команды, пропуски и прочитанные значения."""
     commands: list[str]
     skipped: list[tuple[str, int, str]]
     values: dict[str, int | str] = field(default_factory=dict)
@@ -147,6 +141,7 @@ class ApplyResult:
 # --- Загрузка libuvc и libusb ---
 
 def _load_cdll(name: str, fallback: str) -> ctypes.CDLL:
+    """Загружает системную разделяемую библиотеку по имени или запасному имени файла."""
     path = ctypes.util.find_library(name) or fallback
     try:
         return ctypes.CDLL(path)
@@ -155,6 +150,7 @@ def _load_cdll(name: str, fallback: str) -> ctypes.CDLL:
 
 
 def _bind(lib: ctypes.CDLL, specs: dict[str, tuple[list, object]]) -> ctypes.CDLL:
+    """Назначает `argtypes` и `restype` всем функциям из словаря `specs`."""
     for fn_name, (argtypes, restype) in specs.items():
         fn = getattr(lib, fn_name)
         fn.argtypes = argtypes
@@ -163,6 +159,7 @@ def _bind(lib: ctypes.CDLL, specs: dict[str, tuple[list, object]]) -> ctypes.CDL
 
 
 def load_libusb() -> ctypes.CDLL:
+    """Загружает `libusb-1.0` для возврата ядерного драйвера `uvcvideo`."""
     vp, i32, u16 = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint16
     return _bind(_load_cdll("usb-1.0", "libusb-1.0.so.0"), {
         "libusb_init": ([ctypes.POINTER(vp)], i32),
@@ -175,6 +172,7 @@ def load_libusb() -> ctypes.CDLL:
 
 
 def load_libuvc() -> ctypes.CDLL:
+    """Загружает `libuvc` и привязывает функции чтения/записи всех контролов из `_CONTROL_TYPES`."""
     vp, i32 = ctypes.c_void_p, ctypes.c_int
     specs: dict[str, tuple[list, object]] = {
         "uvc_init": ([ctypes.POINTER(vp), vp], i32),
@@ -192,7 +190,7 @@ def load_libuvc() -> ctypes.CDLL:
 
 
 def reattach_kernel_driver(vid: int = VENDOR_ID, pid: int = PRODUCT_ID, interfaces: Sequence[int] = (0, 1)) -> None:
-    """Возвращает драйвер uvcvideo на видеоинтерфейсы после закрытия libuvc."""
+    """Возвращает драйвер `uvcvideo` на интерфейсы камеры, иначе пропадёт `/dev/video*`."""
     usb = load_libusb()
     ctx = ctypes.c_void_p()
     if usb.libusb_init(ctypes.byref(ctx)) != 0:
@@ -222,6 +220,7 @@ def _err_text(lib: ctypes.CDLL, code: int) -> str:
 
 @contextmanager
 def _open_device(lib: ctypes.CDLL, vid: int, pid: int, serial: str | None = None) -> Iterator[ctypes.c_void_p]:
+    """Открывает USB-камеру через `libuvc` и после закрытия возвращает драйвер ядра."""
     ctx, dev, devh = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
     opened = False
 
@@ -274,6 +273,7 @@ def read_camera_settings(
     serial: str | None = SERIAL_NUMBER,
     names: Sequence[str] = CONTROL_NAMES,
 ) -> dict[str, int | str]:
+    """Читает текущие значения указанных контролов камеры через `libuvc`."""
     lib = load_libuvc()
     with _open_device(lib, vid, pid, serial) as devh:
         return _read_from_handle(lib, devh, names)
@@ -287,6 +287,7 @@ def apply_camera_settings(
     *,
     dry_run: bool = False,
 ) -> ApplyResult:
+    """Применяет список `(имя, значение)` к камере и перечитывает фактические настройки."""
     commands = [f"uvc_set_{name}(devh, {value})" for name, value in controls]
     if dry_run:
         return ApplyResult(commands=commands, skipped=[])
@@ -306,6 +307,7 @@ def apply_camera_settings(
 # --- CLI ---
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Точка входа CLI: показ, применение сырых настроек или сброс камеры."""
     parser = argparse.ArgumentParser(description="Настройка UVC-камеры напрямую по USB через libuvc.")
     parser.add_argument("--vid", type=lambda s: int(s, 16), default=VENDOR_ID, help=f"USB VID (по умолч. {VENDOR_ID:04x}).")
     parser.add_argument("--pid", type=lambda s: int(s, 16), default=PRODUCT_ID, help=f"USB PID (по умолч. {PRODUCT_ID:04x}).")

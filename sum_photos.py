@@ -1,4 +1,11 @@
-"""Сложение (стекинг) всех изображений из папки в файл photo_<папка>.png."""
+"""Сложение (стекинг) изображений из папки с необязательным вычитанием фона.
+
+Поддерживает режимы:
+- `sum` — сумма пикселей с отсечкой 0..255;
+- `mean` — среднее арифметическое кадров (0..255);
+- `normalize` — масштабирование так, чтобы максимум попал в 255;
+- `sum16` — сумма без потерь в 16-битном RGB PNG (0..65535).
+"""
 
 from __future__ import annotations
 
@@ -18,6 +25,7 @@ MODES = ("sum", "mean", "normalize", "sum16")
 # --- Поиск файлов ---
 
 def _collect_images(folder: Path) -> list[Path]:
+    """Возвращает отсортированный список изображений из каталога `folder`."""
     if not folder.exists():
         raise FileNotFoundError(f"Папка не найдена: {folder}")
     if not folder.is_dir():
@@ -33,6 +41,7 @@ def _collect_images(folder: Path) -> list[Path]:
 
 
 def _collect_background(background: Path) -> list[Path]:
+    """Принимает один файл фона или папку с темновыми кадрами."""
     if not background.exists():
         raise FileNotFoundError(f"Фон не найден: {background}")
     if background.is_dir():
@@ -45,6 +54,8 @@ def _collect_background(background: Path) -> list[Path]:
 # --- Чтение, накопление и сохранение ---
 
 def _accumulate(files: list[Path], expected_size: tuple[int, int] | None = None) -> tuple[np.ndarray, tuple[int, int]]:
+    """Поочерёдно читает кадры в RGB и суммирует их в `uint32` с проверкой совпадения размеров."""
+    # Складываем RGB в uint32, чтобы избежать переполнения 8-битных каналов при стекинге.
     acc: np.ndarray | None = None
     for path in files:
         with Image.open(path) as img:
@@ -66,12 +77,16 @@ def _accumulate(files: list[Path], expected_size: tuple[int, int] | None = None)
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    """Формирует один PNG-чанк формата `[длина][тип][данные][CRC32]`."""
     crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
     return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
 
 
 def _write_png_rgb16(path: Path, width: int, height: int, rgb16_be: bytes) -> None:
-    """Записывает 16-битный RGB PNG из массива big-endian RRGGBB."""
+    """Записывает 16-битный RGB PNG напрямую из буфера big-endian RRGGBB (без потерь).
+
+    Перед каждой строкой добавляется байт фильтра PNG `0` (None).
+    """
     stride = width * 6
     raw = bytearray((stride + 1) * height)
     src = memoryview(rgb16_be)
@@ -116,6 +131,7 @@ def sum_photos(
     net = acc.astype(np.float64)
     if bg_files:
         bg_acc, _ = _accumulate(bg_files, expected_size=(width, height))
+        # Масштабируем сумму фона под число кадров серии, если количество файлов отличается.
         net = np.maximum(net - bg_acc.astype(np.float64) * (len(files) / len(bg_files)), 0.0)
 
     if mode == "sum16":
@@ -137,6 +153,7 @@ def sum_photos(
 # --- CLI ---
 
 def main(argv: list[str] | None = None) -> int:
+    """Точка входа CLI для сложения папки с кадрами."""
     parser = argparse.ArgumentParser(
         description="Суммировать все фото в указанной папке и сохранить как photo_<папка>.png."
     )

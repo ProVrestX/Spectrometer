@@ -1,4 +1,4 @@
-"""Capture still images and live video frames from cameras available to Qt Multimedia."""
+"""Работа с камерой через Qt Multimedia: снимки, видеопоток и фиксация баланса белого."""
 
 import sys
 import time
@@ -30,7 +30,7 @@ PREFERRED_PIXEL_FORMAT = QVideoFrameFormat.PixelFormat.Format_YUYV
 # --- Выбор формата и устройства ---
 
 def _select_camera_format(formats: Sequence[QCameraFormat]) -> QCameraFormat | None:
-    """Pick the highest-resolution uncompressed YUYV format if available."""
+    """Выбирает несжатый формат YUYV наибольшего разрешения (без JPEG-артефактов)."""
     yuyv = [fmt for fmt in formats if fmt.pixelFormat() == PREFERRED_PIXEL_FORMAT]
     if not yuyv:
         return None
@@ -42,11 +42,13 @@ def _select_camera_format(formats: Sequence[QCameraFormat]) -> QCameraFormat | N
 
 @dataclass(frozen=True)
 class CameraDevice:
+    """Краткое описание доступной камеры для списка в интерфейсе."""
     id: bytes
     description: str
 
 
 class CameraController(QObject):
+    """Управляет выбранной камерой, одиночной съёмкой, потоком кадров и ручным ББ."""
     devices_changed = Signal(object)
     ready_changed = Signal(bool)
     image_captured = Signal(QImage)
@@ -132,29 +134,35 @@ class CameraController(QObject):
                 self.error_occurred.emit(image_capture.errorString() or "Не удалось сделать фото.")
             return False
 
-        # A backend may deliver a result before capture() returns its ID.
+        # Бэкенд может вернуть снимок ещё до выхода из capture().
         if self._pending:
             self._request_id = request_id
             self._capture_timer.start(CAPTURE_TIMEOUT_MS)
         return True
 
+    def _disable_video(self) -> None:
+        """Отключает приём видеокадров от сессии Qt."""
+        self._video_enabled = False
+        self._session.setVideoSink(None)
+
     def set_video_enabled(self, enabled: bool) -> bool:
+        """Включает или выключает передачу кадров в `video_frame_received`."""
         if not enabled:
-            self._video_enabled = False
-            self._session.setVideoSink(None)
+            self._disable_video()
             return False
         if self._camera is None or not self._camera.isActive():
-            self._video_enabled = False
-            self._session.setVideoSink(None)
+            self._disable_video()
             self.error_occurred.emit("Камера ещё не готова к видео.")
             return False
         self._last_frame_time = 0.0
         self._video_enabled = True
         self._session.setVideoSink(self._video_sink)
+        # Повторно фиксируем ББ после подключения sink: драйвер может сбросить настройки при старте потока.
         self.lock_white_balance()
         return True
 
     def lock_white_balance(self) -> None:
+        """Фиксирует ручную цветовую температуру (через V4L2 на Linux, Qt или Windows KS)."""
         camera = self._camera
         if camera is None or not camera.isActive() or self._device_id is None:
             return
@@ -191,9 +199,8 @@ class CameraController(QObject):
         self._capture_timer.stop()
         self._pending = False
         self._request_id = None
-        self._video_enabled = False
         self._last_frame_time = 0.0
-        self._session.setVideoSink(None)
+        self._disable_video()
         if camera is not None:
             camera.stop()
             self._session.setImageCapture(None)
@@ -238,8 +245,7 @@ class CameraController(QObject):
         else:
             self.white_balance_status_changed.emit("")
             if self._video_enabled:
-                self._video_enabled = False
-                self._session.setVideoSink(None)
+                self._disable_video()
             if self._pending:
                 self._abort_capture("Камера остановилась во время съёмки.")
                 return
@@ -311,7 +317,7 @@ class CameraController(QObject):
             self._abort_capture(f"Камера не вернула кадр за {CAPTURE_TIMEOUT_MS // 1000} с.")
 
     def _abort_capture(self, message: str) -> None:
-        # A new capture object prevents delayed results from matching a future request.
+        """Сбрасывает текущую съёмку и пересоздаёт `QImageCapture`, чтобы запоздавший кадр не сбил следующий запрос."""
         self._replace_image_capture()
         self._finish_capture()
         self.error_occurred.emit(message)

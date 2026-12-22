@@ -1,4 +1,11 @@
-"""Съёмка калибровки и спектра с остановкой призмы по энкодеру."""
+"""Автоматическая съёмка калибровки и спектра с остановкой призмы по энкодеру.
+
+Поддерживает три режима работы `CalibrationController`:
+- **Калибровка**: проход по позициям энкодера с текущим фокусом, сохранение 8-битных PNG;
+- **Автокалибровка**: поиск линий на каждой остановке и адаптивный подбор фокуса через `FocusSearch`;
+- **Измерение спектра**: накопление `frames_per_position` кадров в 16-битный RGB PNG (`sum_rgb_uint16`)
+  с необязательным ведением фокуса по полиному калибровки.
+"""
 
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -38,8 +45,11 @@ AUTO_FOCUS_REFINEMENTS = (200, 100)
 AUTO_FOCUS_EVERY_N = 2
 
 
+# --- Вспомогательные функции расчёта и сохранения ---
+
+
 def scan_positions(start: int, end: int, step: int) -> list[int]:
-    """Build an inclusive sequence without allocating an unchecked range."""
+    """Строит включительную последовательность позиций энкодера от `start` до `end` с шагом `step`."""
     if any(type(value) is not int for value in (start, end, step)):
         raise ValueError("Начало, конец и шаг должны быть целыми тиками энкодера.")
     if not -MAX_MOVE_DELTA <= min(start, end) <= max(start, end) <= MAX_MOVE_DELTA:
@@ -57,6 +67,7 @@ def scan_positions(start: int, end: int, step: int) -> list[int]:
 
 
 def _rgb8(image: QImage) -> np.ndarray:
+    """Конвертирует `QImage` в массив RGB (`uint32`) для суммирования кадров без переполнения."""
     frame = image.convertToFormat(QImage.Format.Format_RGB888)
     if frame.isNull():
         raise ValueError("не удалось преобразовать кадр в RGB8")
@@ -70,6 +81,7 @@ def _rgb8(image: QImage) -> np.ndarray:
 
 
 def _has_spectral_line(image: QImage) -> bool:
+    """Проверяет наличие заметного пика в узкой центральной горизонтальной полосе кадра."""
     frame = image.scaled(
         640, 480, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation
     ).convertToFormat(QImage.Format.Format_RGB888)
@@ -87,6 +99,7 @@ def _has_spectral_line(image: QImage) -> bool:
 
 
 def _focus_position(focus_target: Callable[[int], int], encoder: int) -> int:
+    """Вычисляет целевой фокус матрицы и ограничивает его рабочим диапазоном `0..7400`."""
     try:
         value = focus_target(encoder)
         if isinstance(value, (bool, np.bool_)):
@@ -98,6 +111,7 @@ def _focus_position(focus_target: Callable[[int], int], encoder: int) -> int:
 
 
 def _save_position(folder: Path, name: str | None, image: QImage | np.ndarray | None, count: int, manifest: dict) -> None:
+    """Атомарно сохраняет кадр (8-бит PNG или `sum_rgb_uint16`) и обновляет `positions.json` через `.tmp`."""
     path = folder / name if name is not None else None
     temporary_image = path.with_suffix(".png.tmp") if path is not None else None
     manifest_path = folder / "positions.json"
@@ -128,6 +142,11 @@ def _save_position(folder: Path, name: str | None, image: QImage | np.ndarray | 
 
 
 class CalibrationController(QObject):
+    """Автомат состояний для калибровки, автокалибровки и измерения спектра.
+
+    Общая последовательность прохода:
+    `STOP -> HOME -> (HOMEM) -> RUN 1 -> MS 0 -> цикл [SETPE -> POS? -> (SETM) -> кадры -> запись] -> RUN 0`.
+    """
     active_changed = Signal(bool)
     board_status_changed = Signal(str)
     camera_status_changed = Signal(str)
@@ -212,7 +231,10 @@ class CalibrationController(QObject):
             detail = f"позиция {index + 1}/{len(self._positions)} ({self._positions[index]} тиков)"
         return f"{self.mode_label}: {detail}…"
 
+    # --- Запуск и остановка ---
+
     def can_start(self, *, camera_ready: bool, capturing: bool) -> bool:
+        """Проверяет, что плата свободна, камера готова и другой проход не запущен."""
         return (
             self._board.connection == "connected"
             and self._board.activity == "idle"
@@ -234,6 +256,7 @@ class CalibrationController(QObject):
         autofocus: bool = False,
         focus_start: int = AUTO_FOCUS_START,
     ) -> bool:
+        """Проверяет параметры, создаёт папку серии и начинает проход с остановки `STOP`."""
         if self._active or self._board.connection != "connected" or self._board.activity != "idle":
             return False
         self._measurement = measurement
@@ -295,7 +318,7 @@ class CalibrationController(QObject):
                 index += 1
 
     def cancel(self, message: str | None = None) -> None:
-        # The STOP button releases the scan before sending its own priority STOP.
+        # Кнопка STOP сначала снимает флаг активного сканирования, затем сама шлёт приоритетный STOP.
         if self._active:
             self._finish(message or f"{self.mode_label}: остановлено")
 
@@ -306,6 +329,8 @@ class CalibrationController(QObject):
     def close(self) -> None:
         self.cancel()
         self._save_pool.shutdown(wait=False, cancel_futures=True)
+
+    # --- Автомат состояний призмы ---
 
     def _send(self, stage: str, command: str, value: int | None = None) -> bool:
         self._timer.stop()
@@ -384,24 +409,28 @@ class CalibrationController(QObject):
             else:
                 self._timer.start(POSITION_TIMEOUT_MS)
         elif self._stage == "run_off":
-            output = self._output_dir
-            measurement = self._measurement
-            autocalibration = self._autofocus
-            captured = [row for row in self._records if row["file"] is not None]
-            message = f"{self.mode_label}: сохранено {len(captured)} фото в {output.parent.name}/{output.name}"
-            fit_ready = False
-            if autocalibration:
-                skipped = len(self._positions) - len(captured)
-                if skipped:
-                    message += f". Пропущено точек без линии: {skipped}"
-                fit_ready = len({row["actual_encoder_ticks"] for row in captured}) >= 2
-                if not fit_ready:
-                    message += ". Для расчёта модели нужны кадры с линиями хотя бы в двух разных позициях."
-            self._finish(message)
-            if measurement:
-                self.spectrum_saved.emit(output)
-            elif fit_ready:
-                self.calibration_saved.emit(output)
+            self._complete_scan()
+
+    def _complete_scan(self) -> None:
+        """Завершает успешный проход и уведомляет вкладку спектра о сохранённой серии."""
+        output = self._output_dir
+        measurement = self._measurement
+        autocalibration = self._autofocus
+        captured = [row for row in self._records if row["file"] is not None]
+        message = f"{self.mode_label}: сохранено {len(captured)} фото в {output.parent.name}/{output.name}"
+        fit_ready = False
+        if autocalibration:
+            skipped = len(self._positions) - len(captured)
+            if skipped:
+                message += f". Пропущено точек без линии: {skipped}"
+            fit_ready = len({row["actual_encoder_ticks"] for row in captured}) >= 2
+            if not fit_ready:
+                message += ". Для расчёта модели нужны кадры с линиями хотя бы в двух разных позициях."
+        self._finish(message)
+        if measurement:
+            self.spectrum_saved.emit(output)
+        elif fit_ready:
+            self.calibration_saved.emit(output)
 
     def _next_position(self) -> None:
         if self._position_index == len(self._positions):
@@ -439,6 +468,8 @@ class CalibrationController(QObject):
             self._fail(str(error))
             return
         self._move_matrix(target)
+
+    # --- Фокусировка матрицы ---
 
     def _advance_focus(self) -> None:
         target = self._focus_search.next_position()
@@ -496,7 +527,43 @@ class CalibrationController(QObject):
         self.board_status_changed.emit(self.board_status)
         self._timer.start(FRAME_TIMEOUT_MS)
 
+    def _create_focus_search(self) -> FocusSearch:
+        """Создаёт план поиска фокуса: от стартовой точки вниз или в окне вокруг прошлого фокуса."""
+        if self._has_focus:
+            focus_lower = max(MATRIX_MIN, self._line_focus - AUTO_FOCUS_WINDOW)
+            focus_upper = min(MATRIX_MAX, self._line_focus + AUTO_FOCUS_WINDOW)
+            stop_on_misses = False
+        else:
+            focus_lower = MATRIX_MIN
+            focus_upper = min(MATRIX_MAX, self._line_focus + AUTO_FOCUS_COARSE_STEP)
+            stop_on_misses = True
+        return FocusSearch(
+            focus_lower, focus_upper, AUTO_FOCUS_COARSE_STEP,
+            refinements=AUTO_FOCUS_REFINEMENTS, descending=True,
+            stop_coarse_early=True, stop_on_misses=stop_on_misses,
+        )
+
+    def _handle_line_detection(self, has_line: bool) -> None:
+        """Решает, сохранять ли кадр и запускать ли автофокус после проверки видимости линии."""
+        if not has_line:
+            self.log_message.emit("INFO", f"Автокалибровка: при {self._actual_position} тиках линия не видна. Идём дальше.")
+            self._save(None)
+            return
+        self._visible_count += 1
+        is_last = self._position_index == len(self._positions) - 1
+        should_focus = (
+            self._visible_count == 1
+            or is_last
+            or self._focus_retry
+            or (self._visible_count - 1) % AUTO_FOCUS_EVERY_N == 0
+        )
+        if should_focus:
+            self._focus_search = self._create_focus_search()
+        self._save(self._reference_image)
+        self._reference_image = None
+
     def _score_frame(self, image: QImage) -> None:
+        """Накапливает оценки по `FOCUS_FRAMES` свежим кадрам и берёт медиану."""
         detecting = self._stage == "detect_line"
         try:
             if detecting:
@@ -515,37 +582,12 @@ class CalibrationController(QObject):
             self._timer.stop()
             value = median(self._focus_scores) if len(self._focus_scores) >= 2 else None
             if detecting:
-                if value is None:
-                    self.log_message.emit("INFO", f"Автокалибровка: при {self._actual_position} тиках линия не видна. Идём дальше.")
-                    self._save(None)
-                    return
-                self._visible_count += 1
-                is_last = self._position_index == len(self._positions) - 1
-                should_focus = (
-                    self._visible_count == 1
-                    or is_last
-                    or self._focus_retry
-                    or (self._visible_count - 1) % AUTO_FOCUS_EVERY_N == 0
-                )
-                if should_focus:
-                    if self._has_focus:
-                        focus_lower = max(MATRIX_MIN, self._line_focus - AUTO_FOCUS_WINDOW)
-                        focus_upper = min(MATRIX_MAX, self._line_focus + AUTO_FOCUS_WINDOW)
-                        stop_on_misses = False
-                    else:
-                        focus_lower = MATRIX_MIN
-                        focus_upper = min(MATRIX_MAX, self._line_focus + AUTO_FOCUS_COARSE_STEP)
-                        stop_on_misses = True
-                    self._focus_search = FocusSearch(
-                        focus_lower, focus_upper, AUTO_FOCUS_COARSE_STEP,
-                        refinements=AUTO_FOCUS_REFINEMENTS, descending=True,
-                        stop_coarse_early=True, stop_on_misses=stop_on_misses,
-                    )
-                self._save(self._reference_image)
-                self._reference_image = None
+                self._handle_line_detection(value is not None)
                 return
             self._focus_search.record(self._matrix_position, value)
             self._advance_focus()
+
+    # --- Захват кадров и фоновое сохранение ---
 
     def _start_frames(self) -> None:
         self._stage = "frames"

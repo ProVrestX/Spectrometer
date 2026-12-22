@@ -1,4 +1,8 @@
-"""Processing controls and spectrum preview for the desktop application."""
+"""Вкладка обработки и предпросмотра спектров для настольного приложения.
+
+Тяжёлые расчёты (сшивка спектра и построение калибровки) выполняются в фоновом
+потоке через `ThreadPoolExecutor`, а готовность результата опрашивается таймером Qt.
+"""
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime
@@ -22,7 +26,11 @@ from PySide6.QtWidgets import (
 )
 
 
+# --- Фоновые задачи обработки ---
+
+
 def _process_series(series: Path, calibration: Path) -> Path:
+    """Собирает спектр из папки/ZIP, атомарно сохраняет `spectrum.png` и `spectrum.csv`."""
     from spectral_pipeline.calibrate import load_calibration
     from spectral_pipeline.spectrum import build_spectrum, draw_spectrum, write_spectrum_csv
 
@@ -40,6 +48,7 @@ def _process_series(series: Path, calibration: Path) -> Path:
 
 
 def _check_calibration(path: Path) -> Path:
+    """Проверяет корректность файла калибровки и возвращает его путь."""
     from spectral_pipeline.calibrate import load_calibration
 
     load_calibration(path)
@@ -49,6 +58,7 @@ def _check_calibration(path: Path) -> Path:
 def _build_calibration(
     sources: list[Path], focus_samples: Path | list[Path] | None, output: Path | None = None, lamp: str = "neon",
 ) -> Path:
+    """Рассчитывает `calibration.json` по эталонным сериям и необязательным замерам фокуса."""
     from spectral_pipeline.calibrate import build
 
     if output is None:
@@ -63,7 +73,11 @@ def _build_calibration(
     return output / "calibration.json"
 
 
+# --- Виджеты вкладки ---
+
+
 class _SpectrumPreview(QWidget):
+    """Область отображения итогового изображения спектра с сохранением пропорций."""
     def __init__(self):
         super().__init__()
         self._image = QImage()
@@ -90,6 +104,7 @@ class _SpectrumPreview(QWidget):
 
 
 class _CalibrationDialog(QDialog):
+    """Диалог выбора лампы, эталонных серий и файлов замеров фокуса для сборки калибровки."""
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle("Собрать калибровку по эталонным сериям")
@@ -173,6 +188,7 @@ class _CalibrationDialog(QDialog):
 
 
 class SpectrumView(QWidget):
+    """Управляет меню файлов, фоновым запуском обработки и показом готового спектра."""
     calibration_changed = Signal(object)
     result_ready = Signal(object)
     busy_changed = Signal(bool)
@@ -276,7 +292,28 @@ class SpectrumView(QWidget):
         for action in self._actions:
             action.setEnabled(not self.busy and not self._acquisition_active and not self._closed)
 
+    def _apply_spectrum_result(self, result: Path) -> None:
+        """Загружает готовое изображение спектра, показывает его и открывает папку результата."""
+        image = QImage(str(result))
+        if image.isNull():
+            raise ValueError(f"не удалось открыть {result.name}")
+        self.preview.set_image(image)
+        self._result = result
+        self._open_result.setEnabled(True)
+        self.status.setText(f"Сохранены PNG и CSV в {result.parent}")
+        if not self._open_result_folder():
+            self.status.setText(f"Сохранены PNG и CSV в {result.parent}. Не удалось открыть папку.")
+        self.result_ready.emit(result)
+
+    def _apply_calibration_result(self, result: Path) -> None:
+        """Сохраняет путь к новой модели калибровки и уведомляет главное окно."""
+        self._calibration_path = result
+        self._show_calibration_name()
+        self.status.setText(f"Калибровка выбрана: {result}")
+        self.calibration_changed.emit(result)
+
     def _collect_result(self):
+        """Проверяет завершение фоновой задачи и применяет результат в потоке GUI."""
         future = self._future
         if future is None or not future.done():
             return
@@ -285,21 +322,9 @@ class SpectrumView(QWidget):
         try:
             result = future.result()
             if self._kind == "spectrum":
-                image = QImage(str(result))
-                if image.isNull():
-                    raise ValueError(f"не удалось открыть {result.name}")
-                self.preview.set_image(image)
-                self._result = result
-                self._open_result.setEnabled(True)
-                self.status.setText(f"Сохранены PNG и CSV в {result.parent}")
-                if not self._open_result_folder():
-                    self.status.setText(f"Сохранены PNG и CSV в {result.parent}. Не удалось открыть папку.")
-                self.result_ready.emit(result)
+                self._apply_spectrum_result(result)
             else:
-                self._calibration_path = result
-                self._show_calibration_name()
-                self.status.setText(f"Калибровка выбрана: {result}")
-                self.calibration_changed.emit(result)
+                self._apply_calibration_result(result)
         except Exception as error:
             self.status.setText(f"Ошибка обработки: {error}")
         self._update_actions()

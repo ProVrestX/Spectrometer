@@ -1,4 +1,11 @@
-"""Event-driven connection to the spectrometer board."""
+"""Событийно-ориентированное подключение к плате спектрометра по последовательному порту.
+
+Основные сценарии:
+- при подключении выполняется рукопожатие `*IDN? -> INIT -> POS? -> READ?`;
+- обычные команды отправляются строго по одной с контролем таймаута и подтверждения;
+- команда `STOP` имеет приоритет и может прервать текущую операцию или `HOME`/`HOMEM`;
+- после `HOME`, `STOP`, концевиков и таймаутов состояние перечитывается через `POS?` и `READ?`.
+"""
 
 from collections import deque
 from dataclasses import dataclass, replace
@@ -14,6 +21,9 @@ REPLY_TIMEOUT_MS = 2000
 HOME_TIMEOUT_MS = 32000
 
 _SNAPSHOT = ("POS?", "READ?")
+_MOVE_COMMANDS = {"MOVP", "SETP", "MOVPE", "SETPE", "MOVM", "SETM"}
+_HOME_COMMANDS = {"HOME", "HOMEM"}
+_ERROR_CAPABLE_COMMANDS = _MOVE_COMMANDS | {"RUN", "MS", "SPEEDP", "SPEEDM", "ACCELP"}
 _REPLIES = {
     "*IDN?": {"identity"},
     "POS?": {"position"},
@@ -38,21 +48,22 @@ _REPLIES = {
 
 @dataclass(frozen=True)
 class _Pending:
+    """Ожидаемый ответ на отправленную команду."""
     command: str
     value: int | None
-    role: str
+    role: str  # "user", "handshake" или "verify"
 
     def matches(self, reply: Message) -> bool:
+        """Проверяет, соответствует ли входящее сообщение ожидаемой команде."""
         if reply.kind == "reply_error":
-            return self.role == "user" and self.command in {
-                "MOVP", "SETP", "MOVPE", "SETPE", "MOVM", "SETM", "RUN", "MS", "SPEEDP", "SPEEDM", "ACCELP"
-            }
+            return self.role == "user" and self.command in _ERROR_CAPABLE_COMMANDS
         return reply.kind in _REPLIES[self.command] and (
             self.value is None or self.value == reply.value
         )
 
 
 class BoardSerial(QObject):
+    """Управляет обменом с платой Teensy, её состоянием, таймаутами и сигналами для GUI."""
     connection_changed = Signal(str)
     activity_changed = Signal(str)
     position_changed = Signal(object)
@@ -74,6 +85,10 @@ class BoardSerial(QObject):
 
         self._connection = "disconnected"
         self._activity = "idle"
+        self._reset_session_state()
+
+    def _reset_session_state(self) -> None:
+        """Сбрасывает буфер строк, очередь проверок, флаги движения и кеш состояния платы."""
         self._framer = LineFramer()
         self._position: Position | None = None
         self._state: BoardState | None = None
@@ -129,6 +144,7 @@ class BoardSerial(QObject):
     # --- Подключение и отправка команд ---
 
     def connect_port(self, name: str) -> bool:
+        """Открывает COM-порт и запускает рукопожатие `*IDN? -> INIT -> POS? -> READ?`."""
         if self._connection != "disconnected":
             return self._reject("Последовательный порт уже открыт.")
         if not name:
@@ -151,10 +167,12 @@ class BoardSerial(QObject):
         return self._connection != "disconnected"
 
     def disconnect_port(self) -> None:
+        """Закрывает последовательный порт, если он открыт."""
         if self._connection != "disconnected":
             self._close("Порт закрыт.")
 
     def send(self, command: str, value: int | None = None) -> bool:
+        """Проверяет состояние платы и отправляет пользовательскую команду."""
         try:
             wire = encode_command(command, value)
         except ValueError as error:
@@ -169,16 +187,17 @@ class BoardSerial(QObject):
             return self._connection == "connected"
         if self._activity != "idle":
             return self._reject("Дождитесь завершения текущей операции с платой.")
-        if command in {"MOVP", "SETP", "MOVPE", "SETPE", "MOVM", "SETM"} and self._run != 1:
+        if command in _MOVE_COMMANDS and self._run != 1:
             return self._reject("Перед перемещением включите драйверы кнопкой RUN 1.")
-        if command in {"HOME", "HOMEM"}:
+        if command in _HOME_COMMANDS:
             self._homing = True
             self._run = None
 
-        timeout = HOME_TIMEOUT_MS if command in {"HOME", "HOMEM"} else REPLY_TIMEOUT_MS
+        timeout = HOME_TIMEOUT_MS if command in _HOME_COMMANDS else REPLY_TIMEOUT_MS
         return self._write(_Pending(command, value, "user"), wire, timeout)
 
     def _send_stop(self, wire: bytes) -> bool:
+        """Немедленно отправляет `STOP`, сбрасывая текущую очередь ожиданий."""
         previous = self._pending
         if previous is not None and previous.command == "STOP":
             return False
@@ -209,7 +228,7 @@ class BoardSerial(QObject):
             role = self._sequence_role
             self._sequence_role = None
             self._uncertain = False
-            # The current firmware only answers snapshots outside HOME.
+            # Текущая прошивка отвечает на POS?/READ? только вне режима HOME.
             self._homing = False
             if role == "handshake":
                 self._set_connection("connected")
@@ -229,6 +248,7 @@ class BoardSerial(QObject):
     # --- Приём и разбор сообщений ---
 
     def _receive(self) -> None:
+        """Читает байты из порта, разбирает строки и обновляет состояние и ожидания."""
         dropped = self._framer.dropped_lines
         lines = self._framer.feed(bytes(self._port.readAll()))
         if dropped != self._framer.dropped_lines:
@@ -237,6 +257,7 @@ class BoardSerial(QObject):
             if self._connection == "disconnected":
                 break
             message = parse_line(line)
+            # Частый поток телеметрии POS: не засоряет журнал.
             if message.kind != "telemetry":
                 self.log_line.emit("RX", message.text)
             self._apply_message(message)
@@ -371,7 +392,8 @@ class BoardSerial(QObject):
             self._update_activity()
 
     def _forget_confirmation(self, command: str) -> None:
-        if command in {"HOME", "HOMEM", "RUN", "STOP"}:
+        """Сбрасывает кешированный параметр, если подтверждение команды истекло по таймауту."""
+        if command in _HOME_COMMANDS | {"RUN", "STOP"}:
             self._run = None
         elif command == "MS":
             self._ms = None
@@ -387,19 +409,10 @@ class BoardSerial(QObject):
             self._close(f"Ошибка последовательного порта. {self._port.errorString()}", "ERROR")
 
     def _close(self, reason: str, level: str = "INFO") -> None:
+        """Закрывает порт, сбрасывает состояние сессии и уведомляет подписчиков."""
         pending = self._pending
-        self._pending = None
         self._timeout.stop()
-        self._checks.clear()
-        self._sequence_role = None
-        self._framer = LineFramer()
-        self._homing = False
-        self._backoff = False
-        self._uncertain = False
-        self._refresh_needed = False
-        self._position = None
-        self._state = None
-        self._run = self._ms = self._speed = self._matrix_speed = self._acceleration = None
+        self._reset_session_state()
         self._set_connection("disconnected")
         if self._port.isOpen():
             self._port.close()
@@ -420,6 +433,7 @@ class BoardSerial(QObject):
             self.connection_changed.emit(connection)
 
     def _update_activity(self) -> None:
+        """Вычисляет текущее состояние занятости платы по приоритету флагов."""
         pending = self._pending
         if pending is not None and pending.command == "STOP":
             activity = "stopping"

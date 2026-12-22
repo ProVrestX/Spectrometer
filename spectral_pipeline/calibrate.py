@@ -1,4 +1,12 @@
-"""Fit the neon wavelength calibration and convert motor positions or image pixels to nm."""
+"""Калибровка длин волн по эталонным лампам (неон / ртуть) и сшивка панорам.
+
+Этапы построения калибровки (`build`):
+1. Чтение кадров и усреднение повторяющихся позиций энкодера (`describe_scan`).
+2. Выделение пиков и сопоставление с каталогом линий NIST Ne I / Hg I (`measure`).
+3. Оценка масштаба (пикс/тик) по смещению одних и тех же линий между кадрами
+   и аппроксимация дисперсионной кривой λ(q) полиномом до 3-й степени (`fit_model`, `build_model`).
+4. Опциональное построение модели фокуса и сохранение `calibration.json`.
+"""
 
 import argparse
 import csv
@@ -21,8 +29,8 @@ RESULTS = Path("results")
 NIST = "https://physics.nist.gov/PhysRefData/Handbook/Tables/neontable2.htm"
 NIST_MERCURY = "https://physics.nist.gov/PhysRefData/Handbook/Tables/mercurytable2.htm"
 
-# Approximate positions locate the observed peaks. Reference wavelengths are in air.
-# The unresolved 597.46–597.55 nm feature has no single reference wavelength.
+# Приблизительные позиции задают область поиска пиков; эталонные длины волн приведены для воздуха.
+# Неразрешённый дублет 597.46–597.55 нм не имеет одной эталонной длины волны (помечен None).
 LINES = [
     (171.7, 724.51666), (202.0, 703.24131), (216.8, 692.94673),
     (247.1, 671.70430), (252.55, 667.82762), (263.8, 659.89529),
@@ -34,7 +42,7 @@ LINES = [
     (365.66, 588.18952), (369.73, 585.24879),
 ]
 NEON_LINES = LINES
-# Visible and near-UV Hg I reference lines (air wavelengths in nm) and extrapolated tick seeds.
+# Опорные линии Hg I в видимом и ближнем УФ диапазоне (длины волн в воздухе, нм) и примерные позиции в тиках.
 MERCURY_LINES = [
     (193.8, 708.1900),
     (218.7, 690.7460),
@@ -63,13 +71,17 @@ MEASUREMENT_ROWS = [300, 600, REFERENCE_Y, 950, 1150]
 STRIP_START, STRIP_END, ROW_BIN = 450, 1050, 5
 
 
+# --- Чтение кадров и выделение профилей ---
+
+
 def _describe_frame(name, data, *, profiles, strips, image_format=None):
+    """Декодирует кадр, приводит к 2560×1440 (16:9) и строит профили строк и полосу для сшивки."""
     rgb = read_rgb(name, data, image_format=image_format)
     height, width = rgb.shape[:2]
     if (width, height) != (WIDTH, HEIGHT):
         if width < 2 or height < 2 or width * HEIGHT != height * WIDTH:
             raise ValueError(f"{name}: expected a 16:9 frame with the calibrated orientation")
-        # Match the calibration coordinates using linear interpolation with aligned endpoints.
+        # Приводим кадр к калибровочному размеру линейной интерполяцией с выровненными краями.
         rgb = zoom(rgb, (HEIGHT / height, WIDTH / width, 1), order=1)
     row_profiles = np.stack([rgb[y-12:y+13].mean(axis=0) for y in MEASUREMENT_ROWS]) if profiles else None
     strip = rgb[STRIP_START:STRIP_END].reshape(-1, ROW_BIN, WIDTH, 3).mean(axis=1) if strips else None
@@ -77,7 +89,7 @@ def _describe_frame(name, data, *, profiles, strips, image_format=None):
 
 
 def describe_scan(groups, read, *, profiles=True, strips=True, image_format=None):
-    """Average repeated actual encoder positions before stitching or fitting."""
+    """Поочерёдно читает и усредняет кадры с одинаковой фактической позицией энкодера."""
     for position, names in groups.items():
         row_profiles, strip = _describe_frame(names[0], read(names[0]), profiles=profiles, strips=strips, image_format=image_format)
         for name in names[1:]:
@@ -95,20 +107,24 @@ def describe_scan(groups, read, *, profiles=True, strips=True, image_format=None
 
 
 def read_scan(path, *, profiles=True, strips=True):
-    """Read frames ordered by actual encoder position at each frame's right edge."""
+    """Читает всю серию в словарь `{позиция_правого_края: (row_profiles, strip)}`."""
     image_format = scan_metadata(path).get("image_format")
     with scan_sources(path) as (groups, read):
         return dict(describe_scan(groups, read, profiles=profiles, strips=strips, image_format=image_format))
 
 
 def subpixel_peak(signal, x):
+    """Уточняет положение максимума по параболе через три соседние точки."""
     left, center, right = signal[x-1:x+2]
     curvature = left - 2 * center + right
     return x + 0.5 * (left - right) / curvature if curvature < 0 else float(x)
 
 
+# --- Поиск и сопоставление эталонных линий ---
+
+
 def _estimate_seed_offset(q_vals):
-    """Estimate global encoder offset between observed peaks and neon seed positions."""
+    """Оценивает глобальный сдвиг энкодера между найденными пиками и опорными позициями неона."""
     if q_vals.size == 0:
         return 0.0
     seeds = np.array([seed for seed, _ in LINES], dtype=np.float64)
@@ -166,7 +182,7 @@ def _match_neon_series(series, frame_data):
                 continue
             candidate = candidates[np.argmax(proms[candidates])]
             x = int(peaks[candidate])
-            # The opening frame of this scan has a split, distorted image of 724.52 nm.
+            # Первый кадр этой серии содержит раздвоенное искажённое изображение линии 724.52 нм.
             if series.endswith("171044") and p == 164 and index == 0:
                 continue
             obs.append((index, p, subpixel_peak(central, x)))
@@ -191,7 +207,7 @@ def _cluster_peaks(frame_data, *, excluded=(), min_q=None):
     pts.sort(key=lambda item: item[0])
     clusters = []
     for q, prom, p, x, frame_idx in pts:
-        # Keep the 365.02 / 365.48 / 366.33 nm UV triplet (~0.66 and ~1.18 ticks apart) separated.
+        # Сохраняем разделение УФ-триплета 365.02 / 365.48 / 366.33 нм (~0.66 и ~1.18 тика между линиями).
         if clusters and q - clusters[-1]["qs"][-1] < 0.50:
             clusters[-1]["qs"].append(q)
             clusters[-1]["prom"] = max(clusters[-1]["prom"], prom)
@@ -203,7 +219,45 @@ def _cluster_peaks(frame_data, *, excluded=(), min_q=None):
     return clusters
 
 
+def _greedy_pair_matches(q_obs, q_pred, tol):
+    """Жадно сопоставляет эталонные позиции `q_pred` с ближайшими пиками `q_obs` в пределах `tol`."""
+    pairs = {}
+    used_obs = set()
+    candidates = sorted(
+        (float(abs(q_obs[k] - q_pred[r])), r, k)
+        for r in range(len(q_pred)) for k in range(len(q_obs))
+        if abs(q_obs[k] - q_pred[r]) < tol
+    )
+    for _, r, k in candidates:
+        if r not in pairs and k not in used_obs:
+            pairs[r] = k
+            used_obs.add(k)
+    return pairs
+
+
+def _refine_mercury_pairs(pairs, q_obs, wls):
+    """Двумя проходами подгоняет полином q(λ) и пересобирает пары с уменьшающимся допуском."""
+    for refine_pass in range(2):
+        r_ids = sorted(pairs)
+        qs_m = np.array([q_obs[pairs[r]] for r in r_ids])
+        wl_m = np.array([wls[r] for r in r_ids])
+        deg = 3 if (refine_pass > 0 and len(r_ids) >= 6) else (2 if len(r_ids) >= 3 else 1)
+        poly_wl = Polynomial.fit(qs_m, wl_m, deg)
+        grid = np.linspace(qs_m.min(), qs_m.max(), 40)
+        deriv = poly_wl.deriv()(grid)
+        # Отсекаем немонотонные или физически невозможные наклоны дисперсии (нм/тик).
+        if not np.all((deriv < -0.20) & (deriv > -1.8)):
+            return {}
+        q_refined = Polynomial.fit(wl_m, qs_m, deg)(wls)
+        tol_refine = 3.5 if refine_pass == 0 else 1.2
+        pairs = _greedy_pair_matches(q_obs, q_refined, tol_refine)
+        if len(pairs) < MIN_MERCURY_LINES:
+            return pairs
+    return pairs
+
+
 def _match_mercury_clusters(clusters, *, max_candidates=16):
+    """Ищет лучшее соответствие кластеров пиков эталонным линиям ртути перебором пар точек."""
     top = sorted(clusters, key=lambda c: c["prom"], reverse=True)[:max_candidates]
     top.sort(key=lambda c: c["q"])
     n_obs = len(top)
@@ -232,51 +286,14 @@ def _match_mercury_clusters(clusters, *, max_candidates=16):
                         continue
                     q_pred = q_obs[ia] + stretch * (seeds - seeds[ri])
                     tol = max(4.0, 0.09 * dq_obs)
-                    pairs = {}
-                    used_obs = set()
-                    candidates = sorted(
-                        (float(abs(q_obs[k] - q_pred[r])), r, k)
-                        for r in range(n_ref) for k in range(n_obs)
-                        if abs(q_obs[k] - q_pred[r]) < tol
-                    )
-                    for _, r, k in candidates:
-                        if r not in pairs and k not in used_obs:
-                            pairs[r] = k
-                            used_obs.add(k)
+                    pairs = _greedy_pair_matches(q_obs, q_pred, tol)
                     if len(pairs) < MIN_MERCURY_LINES:
                         continue
                     signature = tuple(sorted(pairs.items()))
                     if signature in seen_initial:
                         continue
                     seen_initial.add(signature)
-                    for refine_pass in range(2):
-                        r_ids = sorted(pairs)
-                        qs_m = np.array([q_obs[pairs[r]] for r in r_ids])
-                        wl_m = np.array([wls[r] for r in r_ids])
-                        deg = 3 if (refine_pass > 0 and len(r_ids) >= 6) else (2 if len(r_ids) >= 3 else 1)
-                        poly_wl = Polynomial.fit(qs_m, wl_m, deg)
-                        grid = np.linspace(qs_m.min(), qs_m.max(), 40)
-                        deriv = poly_wl.deriv()(grid)
-                        if not np.all((deriv < -0.20) & (deriv > -1.8)):
-                            pairs = {}
-                            break
-                        poly_q = Polynomial.fit(wl_m, qs_m, deg)
-                        q_refined = poly_q(wls)
-                        new_pairs = {}
-                        used = set()
-                        tol_refine = 3.5 if refine_pass == 0 else 1.2
-                        refined_cands = sorted(
-                            (float(abs(q_obs[k] - q_refined[r])), r, k)
-                            for r in range(n_ref) for k in range(n_obs)
-                            if abs(q_obs[k] - q_refined[r]) < tol_refine
-                        )
-                        for _, r, k in refined_cands:
-                            if r not in new_pairs and k not in used:
-                                new_pairs[r] = k
-                                used.add(k)
-                        pairs = new_pairs
-                        if len(pairs) < MIN_MERCURY_LINES:
-                            break
+                    pairs = _refine_mercury_pairs(pairs, q_obs, wls)
                     if len(pairs) < MIN_MERCURY_LINES:
                         continue
                     r_ids = sorted(pairs)
@@ -346,8 +363,11 @@ def measure(scans, *, lamp="neon"):
     return np.asarray(observations), float(np.median(slopes))
 
 
+# --- Построение и применение модели дисперсии ---
+
+
 def fit_model(observations, *, lines=LINES, domain=None):
-    """Estimate image scale from repeated views of each line, then fit dispersion."""
+    """Оценивает масштаб (пикс/тик) по повторным наблюдениям линий и подгоняет полином λ(q)."""
     groups = {int(j): observations[observations[:, 0] == j, 1:] for j in np.unique(observations[:, 0])}
     centered = np.concatenate([group - group.mean(axis=0) for group in groups.values()])
     p, x = centered.T
@@ -365,6 +385,7 @@ def fit_model(observations, *, lines=LINES, domain=None):
 
 
 def build_model(observations, tilt, *, lamp="neon"):
+    """Строит словарь модели калибровки и оценивает ошибку кросс-валидацией leave-one-line-out."""
     lines, min_lines, source = _line_catalog(lamp)
     reference_ids = [j for j, (_, wl) in enumerate(lines) if wl is not None]
     calibration_frames = observations[np.isin(observations[:, 0], reference_ids)]
@@ -422,7 +443,7 @@ def build_model(observations, tilt, *, lamp="neon"):
 
 
 def wavelength(position, model, *, extrapolate=False):
-    """Evaluate the air wavelength in nm at a calibrated position q."""
+    """Вычисляет длину волны в воздухе (нм) для калиброванной координаты `q`."""
     q = np.asarray(position, dtype=float)
     if not np.all(np.isfinite(q)):
         raise ValueError("Position must be finite.")
@@ -434,7 +455,7 @@ def wavelength(position, model, *, extrapolate=False):
 
 
 def pixel_position(frame_position, x, y, model):
-    """Map a raw image pixel (zero-based, from top left) to position q."""
+    """Переводит пиксель исходного кадра `(x, y)` (с учётом наклона линий) в координату `q`."""
     x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
     if not np.all((0 <= x) & (x <= model["width_px"] - 1)) or not np.all((0 <= y) & (y <= model["height_px"] - 1)):
         raise ValueError("Pixel is outside the frame.")
@@ -442,67 +463,76 @@ def pixel_position(frame_position, x, y, model):
     return frame_position + (model["right_edge_x_px"] - x + dx) / model["scale_px_per_position"]
 
 
+# --- Выравнивание и сшивка кадров ---
+
+
+def _frame_gradient_profile(strip, tilt):
+    """Спрямляет наклон линий, суммирует каналы и возвращает сглаженный пространственный градиент."""
+    x_grid = np.arange(WIDTH, dtype=np.float64)
+    row_sum = strip.sum(axis=2)
+    acc = np.zeros(WIDTH, dtype=np.float64)
+    cnt = np.zeros(WIDTH, dtype=np.float64)
+    for r_idx, t in enumerate(tilt):
+        src_x = x_grid + t
+        valid = (src_x >= 0) & (src_x <= WIDTH - 1.001)
+        ix = src_x[valid].astype(int)
+        al = src_x[valid] - ix
+        acc[valid] += (1 - al) * row_sum[r_idx, ix] + al * row_sum[r_idx, ix + 1]
+        cnt[valid] += 1.0
+    prof = acc / np.maximum(cnt, 1.0)
+    # Дифференцирование подавляет постоянную засветку и широкие ореолы.
+    return np.gradient(gaussian_filter1d(prof, 3.0))
+
+
+def _pair_shift_ticks(g1_full, g2_full, dx_nom, scale, shifts, max_shift_px, margin, min_amp):
+    """Находит поправку смещения (в тиках) между двумя соседними кадрами по кросс-корреляции градиентов."""
+    d_base = int(round(dx_nom))
+    corrs = np.zeros(len(shifts), dtype=np.float64)
+    max_amp = 0.0
+    for k, sh in enumerate(shifts):
+        d_int = d_base + int(sh)
+        lo1 = max(margin, margin - d_int)
+        hi1 = min(WIDTH - margin, WIDTH - margin - d_int)
+        if hi1 - lo1 < 150:
+            continue
+        g1 = g1_full[lo1:hi1]
+        g2 = g2_full[lo1 + d_int : hi1 + d_int]
+        a1 = float(np.max(np.abs(g1)))
+        a2 = float(np.max(np.abs(g2)))
+        if a1 < min_amp or a2 < min_amp:
+            continue
+        max_amp = max(max_amp, min(a1, a2))
+        denom = float(np.linalg.norm(g1) * np.linalg.norm(g2))
+        if denom > 1e-6:
+            corrs[k] = float(np.dot(g1, g2) / denom)
+    best_k = int(np.argmax(corrs))
+    best_corr = float(corrs[best_k])
+    if not (0 < best_k < len(corrs) - 1) or max_amp < min_amp or best_corr < 0.80 or best_corr - float(np.median(corrs)) < 0.20:
+        return None
+    sh_sub = subpixel_peak(corrs, best_k) - max_shift_px
+    return (sh_sub + (d_base - dx_nom)) / scale
+
+
 def _estimate_frame_offsets(positions, frames_rgb, scale, tilt, *, min_amp=1.5):
-    """Align overlapping frames via spatial-derivative cross-correlation."""
+    """Выравнивает перекрывающиеся кадры методом МНК по сдвигам градиентных профилей."""
     n = len(positions)
     if n < 2:
         return np.zeros(n, dtype=np.float64)
-    x_grid = np.arange(WIDTH, dtype=np.float64)
-    grads = []
-    for strip in frames_rgb:
-        row_sum = strip.sum(axis=2)
-        acc = np.zeros(WIDTH, dtype=np.float64)
-        cnt = np.zeros(WIDTH, dtype=np.float64)
-        for r_idx, t in enumerate(tilt):
-            src_x = x_grid + t
-            valid = (src_x >= 0) & (src_x <= WIDTH - 1.001)
-            ix = src_x[valid].astype(int)
-            al = src_x[valid] - ix
-            acc[valid] += (1 - al) * row_sum[r_idx, ix] + al * row_sum[r_idx, ix + 1]
-            cnt[valid] += 1.0
-        prof = acc / np.maximum(cnt, 1.0)
-        # Differentiating removes ambient background levels and wide bright halos.
-        grads.append(np.gradient(gaussian_filter1d(prof, 3.0)))
+    grads = [_frame_gradient_profile(strip, tilt) for strip in frames_rgb]
 
     max_shift_px = min(int(round(1.35 * scale)), WIDTH // 6)
     shifts = np.arange(-max_shift_px, max_shift_px + 1)
     margin = 20
-    # Weak anchor pins the overall gauge to the nominal encoder coordinates.
+    # Слабая регуляризация привязывает общую систему координат к показаниям энкодера.
     A = np.eye(n, dtype=np.float64) * 0.005
     b = np.zeros(n, dtype=np.float64)
     for i in range(n - 1):
         dx_nom = (positions[i + 1] - positions[i]) * scale
         if dx_nom <= 0 or dx_nom >= WIDTH - 200:
             continue
-        d_base = int(round(dx_nom))
-        corrs = np.zeros(len(shifts), dtype=np.float64)
-        max_amp = 0.0
-        for k, sh in enumerate(shifts):
-            d_int = d_base + int(sh)
-            lo1 = max(margin, margin - d_int)
-            hi1 = min(WIDTH - margin, WIDTH - margin - d_int)
-            if hi1 - lo1 < 150:
-                continue
-            g1 = grads[i][lo1:hi1]
-            g2 = grads[i + 1][lo1 + d_int : hi1 + d_int]
-            a1 = float(np.max(np.abs(g1)))
-            a2 = float(np.max(np.abs(g2)))
-            if a1 < min_amp or a2 < min_amp:
-                continue
-            max_amp = max(max_amp, min(a1, a2))
-            denom = float(np.linalg.norm(g1) * np.linalg.norm(g2))
-            if denom > 1e-6:
-                corrs[k] = float(np.dot(g1, g2) / denom)
-        best_k = int(np.argmax(corrs))
-        best_corr = float(corrs[best_k])
-        if not (0 < best_k < len(corrs) - 1) or max_amp < min_amp or best_corr < 0.80 or best_corr - float(np.median(corrs)) < 0.20:
+        r_ticks = _pair_shift_ticks(grads[i], grads[i + 1], dx_nom, scale, shifts, max_shift_px, margin, min_amp)
+        if r_ticks is None:
             continue
-        left, center, right = corrs[best_k - 1], corrs[best_k], corrs[best_k + 1]
-        curvature = left - 2 * center + right
-        k_sub = best_k + 0.5 * (left - right) / curvature if curvature < 0 else float(best_k)
-        sh_sub = k_sub - max_shift_px
-        exact_dx_err = sh_sub + (d_base - dx_nom)
-        r_ticks = exact_dx_err / scale
         A[i, i] += 1.0
         A[i + 1, i + 1] += 1.0
         A[i, i + 1] -= 1.0
@@ -513,6 +543,7 @@ def _estimate_frame_offsets(positions, frames_rgb, scale, tilt, *, min_amp=1.5):
 
 
 def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=False, signal_scale=1.0):
+    """Сшивает полосы кадров в единую панораму с коррекцией наклона, фона и весовым смешиванием краёв."""
     items = sorted((float(p), strip) for p, (_, strip) in (frames.items() if isinstance(frames, dict) else frames))
     x_scale = (WIDTH - 1) / (model["width_px"] - 1)
     y_scale = (HEIGHT - 1) / (model["height_px"] - 1)
@@ -529,7 +560,7 @@ def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=F
     cleaned = []
     for _, strip in items:
         smooth = gaussian_filter1d(strip, 1.5, axis=1)
-        # Subtract per-frame baseline while preserving the white point so glare cannot invert saturated line colors.
+        # Вычитаем медиану кадра с сохранением точки белого, чтобы засветка не инвертировала цвета ярких линий.
         baseline = np.minimum(np.percentile(smooth, 50, axis=(0, 1), keepdims=True), 0.90 * max_val)
         cleaned.append(np.maximum(smooth - baseline, 0.0) * (max_val / (max_val - baseline)))
     offsets = _estimate_frame_offsets(positions, cleaned, scale, tilt, min_amp=1.5 * float(np.sqrt(max(signal_scale, 1.0))))
@@ -544,7 +575,7 @@ def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=F
         edge = np.minimum(x, WIDTH - 1 - x)
         weight = np.where(edge >= 0, np.clip(edge / 400, 0.003, 1)**2, 0.)
         if calibration_preview and series.endswith("171044") and p == 164:
-            # Later views cover this line with substantially higher contrast.
+            # Последующие кадры перекрывают эту линию с существенно более высоким контрастом.
             weight *= np.clip((170 - q[cols]) / 2, 0, 1)
         safe_x = x.clip(0, WIDTH - 1.001)
         ix = safe_x.astype(int)
@@ -554,6 +585,7 @@ def stitch(series, frames, model, span_px, *, bounds=None, calibration_preview=F
         weights[:, cols] += weight
     result = merged / np.maximum(weights[..., None], 1e-10)
     display = result / max(float(signal_scale), 1.0)
+    # Для наглядного отображения сжимаем динамический диапазон степенной гаммой 0.65.
     rgb = (255.0 * (np.clip(display, 0.0, 255.0) / 255.0) ** 0.65).clip(0, 255).astype(np.uint8)
     return q, result, Image.fromarray(rgb), weights > 0
 
@@ -652,32 +684,40 @@ def draw_panorama(series, frames, output, model):
     return centers
 
 
+# --- Загрузка и сохранение calibration.json ---
+
+
+def _upgrade_legacy_calibration(model):
+    """Приводит старый формат файла с `wavelength_poly_nm` к общей схеме калибровки."""
+    polynomial = model["wavelength_poly_nm"]
+    width = int(model["image_width"])
+    height = round(width * HEIGHT / WIDTH)
+    return {
+        "schema_version": 1,
+        "width_px": width,
+        "height_px": height,
+        "right_edge_x_px": model["x_max"],
+        "reference_y_px": height // 2,
+        "scale_px_per_position": model["pixels_per_tick"],
+        "tilt_dx_per_dy": 0.0,
+        # Старый формат не хранит границы калиброванного интервала.
+        "q_min": -np.inf,
+        "q_max": np.inf,
+        "polynomial_origin": 0.0,
+        "polynomial_scale": 1.0,
+        "coefficients_nm_ascending": [polynomial[key] for key in ("c0", "c1", "c2")],
+        "focus": model.get("focus"),
+    }
+
+
 def load_calibration(path):
-    """Read a calibration in the shared schema or normalize the application's legacy file."""
+    """Читает `calibration.json` (версий 1/2) или прежний формат приложения и проверяет поля."""
     model = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     if not isinstance(model, dict) or model.get("schema_version", 1) not in (1, 2):
         raise ValueError("Unsupported calibration schema version")
     try:
         if "wavelength_poly_nm" in model:
-            polynomial = model["wavelength_poly_nm"]
-            width = int(model["image_width"])
-            height = round(width * HEIGHT / WIDTH)
-            model = {
-                "schema_version": 1,
-                "width_px": width,
-                "height_px": height,
-                "right_edge_x_px": model["x_max"],
-                "reference_y_px": height // 2,
-                "scale_px_per_position": model["pixels_per_tick"],
-                "tilt_dx_per_dy": 0.0,
-                # Legacy files specify a polynomial but no measured validity interval.
-                "q_min": -np.inf,
-                "q_max": np.inf,
-                "polynomial_origin": 0.0,
-                "polynomial_scale": 1.0,
-                "coefficients_nm_ascending": [polynomial[key] for key in ("c0", "c1", "c2")],
-                "focus": model.get("focus"),
-            }
+            model = _upgrade_legacy_calibration(model)
         for key in (
             "right_edge_x_px", "reference_y_px", "scale_px_per_position", "tilt_dx_per_dy",
             "polynomial_origin", "polynomial_scale", "q_min", "q_max",
@@ -706,7 +746,7 @@ def load_calibration(path):
 
 
 def build(paths, output, *, focus_samples=None, panoramas=False, lamp="neon"):
-    """Fit and save calibration coefficients without stitching by default."""
+    """Рассчитывает модель калибровки по сериям снимков и атомарно записывает `calibration.json`."""
     paths = [Path(path) for path in paths]
     output = Path(output)
     if len({path.stem for path in paths}) != len(paths):

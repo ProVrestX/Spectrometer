@@ -1,3 +1,12 @@
+"""Главное окно настольного приложения управления спектрометром.
+
+Объединяет основные подсистемы:
+- `BoardSerial` — связь с платой Teensy и ручное управление призмой и матрицей;
+- `CameraController` — просмотр видео, одиночные снимки и сумма `SERIES_PHOTO_COUNT` кадров;
+- `AutofocusController` и `CalibrationController` — автофокус, калибровка и съёмка спектра;
+- `SpectrumView` — фоновая обработка серий и выбор файла калибровки.
+"""
+
 import math
 from dataclasses import dataclass
 from datetime import datetime
@@ -70,6 +79,7 @@ _STOP_STYLE = (
 # --- Калибровка длин волн и сохранение PNG ---
 
 def _save_png(image: QImage, path: Path) -> bool:
+    """Сохраняет `QImage` в PNG с учётом настроек сжатия `ENABLE_PNG_COMPRESSION` / `PNG_COMPRESSION`."""
     writer = QImageWriter(str(path), b"png")
     if not ENABLE_PNG_COMPRESSION:
         writer.setCompression(0)
@@ -80,6 +90,10 @@ def _save_png(image: QImage, path: Path) -> bool:
 
 @dataclass(frozen=True)
 class WavelengthCalibration:
+    """Преобразование между показанием энкодера, пикселем `x`, длиной волны и фокусом матрицы.
+
+    Сквозная координата кадра: `q = encoder + (x_max - x) / pixels_per_tick`.
+    """
     x_max: float
     pixels_per_tick: float
     c0: float
@@ -110,56 +124,70 @@ class WavelengthCalibration:
             self.wavelength_nm(encoder, self.x_max),
         )
 
+    def _invert_quadratic(self, wavelength: float, q0: float) -> float:
+        """Аналитическое обращение квадратичной модели на монотонной ветви от нуля энкодера."""
+        difference = wavelength - self.wavelength_nm(0, self.x_max / 2)
+        slope = self.c1 + 2 * self.c2 * q0
+        discriminant = slope * slope + 4 * self.c2 * difference
+        if slope == 0 or discriminant <= 0:
+            raise ValueError("Для этой длины волны нет однозначной позиции по калибровке.")
+        # Устойчивая форма корня выбирает физическую монотонную ветвь.
+        return 2 * difference / (slope + math.copysign(math.sqrt(discriminant), slope))
+
+    def _invert_polynomial(self, wavelength: float, q0: float) -> float:
+        """Численное обращение полинома степени > 2 методом бисекции на монотонном участке."""
+        coefs = self._coefs()
+
+        def slope_at(p: float) -> float:
+            t = (p + q0 - self.polynomial_origin) / self.polynomial_scale
+            deriv = 0.0
+            for power, coef in enumerate(coefs[1:], 1):
+                deriv += power * coef * (t ** (power - 1))
+            return deriv / self.polynomial_scale
+
+        p_max_limit = min(float(MAX_MOVE_DELTA), 5000.0)
+        if math.isfinite(self.q_min) and math.isfinite(self.q_max):
+            p_mid = min(p_max_limit, max(0.0, 0.5 * (self.q_min + self.q_max) - q0))
+        else:
+            p_mid = 270.0
+        slope_mid = slope_at(p_mid)
+        if slope_mid == 0.0:
+            raise ValueError("Для этой длины волны нет однозначной позиции по калибровке.")
+
+        # Расширяем интервал от середины калибровки, пока знак производной не сменится.
+        p_lo = p_mid
+        while p_lo - 1.0 >= -0.5 and slope_at(p_lo - 1.0) * slope_mid > 0:
+            p_lo -= 1.0
+        if p_lo > -0.5 and slope_at(-0.5) * slope_mid > 0:
+            p_lo = -0.5
+        p_hi = p_mid
+        while p_hi + 1.0 <= p_max_limit and slope_at(p_hi + 1.0) * slope_mid > 0:
+            p_hi += 1.0
+        wl_lo = self.wavelength_nm(p_lo, self.x_max / 2.0)
+        wl_hi = self.wavelength_nm(p_hi, self.x_max / 2.0)
+        if not min(wl_lo, wl_hi) <= wavelength <= max(wl_lo, wl_hi):
+            raise ValueError("Длина волны вне диапазона пересчёта от нуля призмы.")
+
+        lo, hi = p_lo, p_hi
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            wl_mid = self.wavelength_nm(mid, self.x_max / 2.0)
+            if (wl_mid - wavelength) * slope_mid > 0:
+                hi = mid
+            else:
+                lo = mid
+        return 0.5 * (lo + hi)
+
     def encoder_for_center(self, wavelength: float, *, extrapolate: bool = True) -> int:
+        """Находит позицию энкодера (в тиках), при которой заданная длина волны окажется в центре кадра."""
         if not math.isfinite(wavelength) or wavelength <= 0:
             raise ValueError("Укажите положительную длину волны.")
         q0 = self.x_max / (2 * self.pixels_per_tick)
         coefs = self._coefs()
         if len(coefs) <= 3 and self.polynomial_origin == 0.0 and self.polynomial_scale == 1.0:
-            difference = wavelength - self.wavelength_nm(0, self.x_max / 2)
-            slope = self.c1 + 2 * self.c2 * q0
-            discriminant = slope * slope + 4 * self.c2 * difference
-            if slope == 0 or discriminant <= 0:
-                raise ValueError("Для этой длины волны нет однозначной позиции по калибровке.")
-            # Select the monotonic branch containing the physical encoder zero.
-            ticks = 2 * difference / (slope + math.copysign(math.sqrt(discriminant), slope))
+            ticks = self._invert_quadratic(wavelength, q0)
         else:
-            def slope_at(p: float) -> float:
-                t = (p + q0 - self.polynomial_origin) / self.polynomial_scale
-                deriv = 0.0
-                for power, coef in enumerate(coefs[1:], 1):
-                    deriv += power * coef * (t ** (power - 1))
-                return deriv / self.polynomial_scale
-
-            p_max_limit = min(float(MAX_MOVE_DELTA), 5000.0)
-            if math.isfinite(self.q_min) and math.isfinite(self.q_max):
-                p_mid = min(p_max_limit, max(0.0, 0.5 * (self.q_min + self.q_max) - q0))
-            else:
-                p_mid = 270.0
-            slope_mid = slope_at(p_mid)
-            if slope_mid == 0.0:
-                raise ValueError("Для этой длины волны нет однозначной позиции по калибровке.")
-            p_lo = p_mid
-            while p_lo - 1.0 >= -0.5 and slope_at(p_lo - 1.0) * slope_mid > 0:
-                p_lo -= 1.0
-            if p_lo > -0.5 and slope_at(-0.5) * slope_mid > 0:
-                p_lo = -0.5
-            p_hi = p_mid
-            while p_hi + 1.0 <= p_max_limit and slope_at(p_hi + 1.0) * slope_mid > 0:
-                p_hi += 1.0
-            wl_lo = self.wavelength_nm(p_lo, self.x_max / 2.0)
-            wl_hi = self.wavelength_nm(p_hi, self.x_max / 2.0)
-            if not min(wl_lo, wl_hi) <= wavelength <= max(wl_lo, wl_hi):
-                raise ValueError("Длина волны вне диапазона пересчёта от нуля призмы.")
-            lo, hi = p_lo, p_hi
-            for _ in range(60):
-                mid = 0.5 * (lo + hi)
-                wl_mid = self.wavelength_nm(mid, self.x_max / 2.0)
-                if (wl_mid - wavelength) * slope_mid > 0:
-                    hi = mid
-                else:
-                    lo = mid
-            ticks = 0.5 * (lo + hi)
+            ticks = self._invert_polynomial(wavelength, q0)
         if not math.isfinite(ticks) or not -0.5 <= ticks <= MAX_MOVE_DELTA:
             raise ValueError("Длина волны вне диапазона пересчёта от нуля призмы.")
         if not extrapolate and not self.q_min <= q0 + ticks <= self.q_max:
@@ -167,11 +195,13 @@ class WavelengthCalibration:
         return round(ticks)
 
     def matrix_target(self, encoder: int) -> int:
+        """Возвращает позицию фокуса матрицы по модели, ограниченную диапазоном `MATRIX_MIN..MATRIX_MAX`."""
         value = round(focus_position(encoder, {"focus": self.focus_model}, extrapolate=True))
         return max(MATRIX_MIN, min(MATRIX_MAX, value))
 
 
 def _load_wavelength_calibration(path: Path = CALIBRATION_FILE) -> WavelengthCalibration | None:
+    """Читает `calibration.json` и подготавливает модель для пересчёта длин волн и фокуса."""
     from spectral_pipeline.calibrate import load_calibration
 
     try:
@@ -202,6 +232,8 @@ def _load_wavelength_calibration(path: Path = CALIBRATION_FILE) -> WavelengthCal
         return None
 
 
+# --- Утилиты построения виджетов ---
+
 def _hbox(*items: QWidget | tuple[QWidget, int]) -> QHBoxLayout:
     row = QHBoxLayout()
     for item in items:
@@ -211,6 +243,18 @@ def _hbox(*items: QWidget | tuple[QWidget, int]) -> QHBoxLayout:
         else:
             row.addWidget(item)
     return row
+
+
+def _action_row(field: QWidget, button: QPushButton) -> QHBoxLayout:
+    """Строка формы из растягивающегося поля ввода и кнопки действия."""
+    return _hbox((field, 1), button)
+
+
+def _c_locale() -> QLocale:
+    """Локаль C без разделителей разрядов для строгой проверки чисел в полях ввода."""
+    locale = QLocale.c()
+    locale.setNumberOptions(QLocale.NumberOption.RejectGroupSeparator)
+    return locale
 
 
 def _scroll_panel(widget: QWidget) -> QScrollArea:
@@ -224,9 +268,7 @@ def _scroll_panel(widget: QWidget) -> QScrollArea:
 def _number_input(minimum: int, maximum: int, placeholder: str, accessible_name: str) -> QLineEdit:
     field = QLineEdit()
     validator = QIntValidator(minimum, maximum, field)
-    locale = QLocale.c()
-    locale.setNumberOptions(QLocale.NumberOption.RejectGroupSeparator)
-    validator.setLocale(locale)
+    validator.setLocale(_c_locale())
     field.setValidator(validator)
     field.setPlaceholderText(placeholder)
     field.setAccessibleName(accessible_name)
@@ -237,9 +279,7 @@ def _wavelength_input(label: str) -> QLineEdit:
     field = QLineEdit()
     validator = QDoubleValidator(0.001, 99999.0, 3, field)
     validator.setNotation(QDoubleValidator.Notation.StandardNotation)
-    locale = QLocale.c()
-    locale.setNumberOptions(QLocale.NumberOption.RejectGroupSeparator)
-    validator.setLocale(locale)
+    validator.setLocale(_c_locale())
     field.setValidator(validator)
     field.setAccessibleName(label)
     return field
@@ -409,12 +449,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.contents, 1)
         self.setCentralWidget(central)
 
-    def _build_controls(self) -> QWidget:
-        controls = QWidget()
-        layout = QVBoxLayout(controls)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        # Положение
+    def _build_position_box(self) -> QGroupBox:
+        """Блок отображения текущего положения призмы и концевиков."""
         pos_box = QGroupBox("Положение призмы")
         pos_layout = QVBoxLayout(pos_box)
         self.encoder = QLabel("Энкодер: — тиков")
@@ -432,9 +468,10 @@ class MainWindow(QMainWindow):
         pos_layout.addWidget(self.step)
         pos_layout.addWidget(self.switches)
         pos_layout.addLayout(_hbox(self.read_position, self.read_state))
-        layout.addWidget(pos_box)
+        return pos_box
 
-        # Призма
+    def _build_prism_box(self) -> QGroupBox:
+        """Блок ручного управления призмой, драйверами и переходом к длине волны."""
         prism_box = QGroupBox("Управление призмой")
         prism_layout = QVBoxLayout(prism_box)
         self.home = QPushButton("Дом")
@@ -460,54 +497,63 @@ class MainWindow(QMainWindow):
         prism_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.delta = _number_input(-MAX_MOVE_DELTA, MAX_MOVE_DELTA, "Например, -10", "Относительное перемещение в шагах")
         self.move = QPushButton("Переместить")
-        prism_form.addRow("На сколько шагов", _hbox((self.delta, 1), self.move))
+        prism_form.addRow("На сколько шагов", _action_row(self.delta, self.move))
 
         self.encoder_delta = _number_input(-LONG_MAX, LONG_MAX, "Например, -10", "Относительное перемещение призмы по энкодеру в тиках")
         self.move_encoder = QPushButton("Переместить")
         self.move_encoder.setToolTip("Переместить призму по энкодеру (MOVPE)")
-        prism_form.addRow("На сколько тиков", _hbox((self.encoder_delta, 1), self.move_encoder))
+        prism_form.addRow("На сколько тиков", _action_row(self.encoder_delta, self.move_encoder))
 
         self.target_wavelength = _wavelength_input("Целевая длина волны в центре кадра, нм")
         self.target_wavelength.setPlaceholderText("Например, 589.3")
         self.goto_wavelength = QPushButton("Перейти")
         self.goto_wavelength.setToolTip("Перейти к длине волны в центре кадра (SETPE)")
-        prism_form.addRow("Длина волны, нм", _hbox((self.target_wavelength, 1), self.goto_wavelength))
+        prism_form.addRow("Длина волны, нм", _action_row(self.target_wavelength, self.goto_wavelength))
 
         self.microstep_mode = QComboBox()
         self.microstep_mode.setAccessibleName("Режим микрошага")
         self.microstep_mode.addItem("0 — крупный шаг", 0)
         self.microstep_mode.addItem("1 — микрошаг 1/16", 1)
         self.set_microstep = QPushButton("Применить")
-        prism_form.addRow("Микрошаг", _hbox((self.microstep_mode, 1), self.set_microstep))
+        prism_form.addRow("Микрошаг", _action_row(self.microstep_mode, self.set_microstep))
 
         self.speed = _number_input(1, LONG_MAX, "Целое больше нуля", "Максимальная скорость в шагах в секунду")
         self.set_speed = QPushButton("Применить")
-        prism_form.addRow("Скорость, шаг/с", _hbox((self.speed, 1), self.set_speed))
+        prism_form.addRow("Скорость, шаг/с", _action_row(self.speed, self.set_speed))
 
         self.settings = QLabel()
         self.settings.setWordWrap(True)
         prism_layout.addLayout(prism_form)
         prism_layout.addWidget(self.settings)
-        layout.addWidget(prism_box)
+        return prism_box
 
-        # Матрица
+    def _build_matrix_box(self) -> QGroupBox:
+        """Блок ручного перемещения и скорости каретки матрицы."""
         matrix_box = QGroupBox("Управление матрицей")
         matrix_layout = QVBoxLayout(matrix_box)
         matrix_form = QFormLayout()
         matrix_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.matrix_delta = _number_input(-LONG_MAX, LONG_MAX, "Например, -10", "Относительное перемещение матрицы в шагах")
         self.matrix_move = QPushButton("Переместить")
-        matrix_form.addRow("На сколько шагов", _hbox((self.matrix_delta, 1), self.matrix_move))
+        matrix_form.addRow("На сколько шагов", _action_row(self.matrix_delta, self.matrix_move))
 
         self.matrix_speed = _number_input(1, LONG_MAX, "Целое больше нуля", "Максимальная скорость матрицы в шагах в секунду")
         self.set_matrix_speed = QPushButton("Применить")
-        matrix_form.addRow("Скорость, шаг/с", _hbox((self.matrix_speed, 1), self.set_matrix_speed))
+        matrix_form.addRow("Скорость, шаг/с", _action_row(self.matrix_speed, self.set_matrix_speed))
 
         self.matrix_settings = QLabel()
         self.matrix_settings.setWordWrap(True)
         matrix_layout.addLayout(matrix_form)
         matrix_layout.addWidget(self.matrix_settings)
-        layout.addWidget(matrix_box)
+        return matrix_box
+
+    def _build_controls(self) -> QWidget:
+        controls = QWidget()
+        layout = QVBoxLayout(controls)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._build_position_box())
+        layout.addWidget(self._build_prism_box())
+        layout.addWidget(self._build_matrix_box())
         layout.addStretch()
         return controls
 
@@ -864,6 +910,18 @@ class MainWindow(QMainWindow):
 
     # --- Камера и сохранение ---
 
+    def _abort_active_camera_work(self, message: str, *, series_message: str | None = None) -> bool:
+        """Прерывает активную автооперацию или накопление серии при сбое/отключении камеры."""
+        operation = self._active_operation()
+        if operation is not None:
+            self._operation_restore_video = False
+            operation.abort(message, stop_board=True)
+            return True
+        if self._series_output is not None:
+            self._finish_photo_series(series_message or f"Сумма фото прервана: {message}")
+            return True
+        return False
+
     def _refresh_cameras(self, devices):
         previous = self.cameras.currentData()
         self.cameras.blockSignals(True)
@@ -882,13 +940,7 @@ class MainWindow(QMainWindow):
         if previous is not None and previous_index < 0:
             self._camera_ready = False
             self._capturing = False
-            operation = self._active_operation()
-            if operation is not None:
-                self._operation_restore_video = False
-                operation.abort("Камера отключена", stop_board=True)
-                return
-            if self._series_output is not None:
-                self._finish_photo_series("Сумма фото прервана: камера отключена")
+            if self._abort_active_camera_work("Камера отключена", series_message="Сумма фото прервана: камера отключена"):
                 return
             self._stop_video(restore_photo=True)
             self.camera_status.setText("Камера отключена")
@@ -1063,13 +1115,7 @@ class MainWindow(QMainWindow):
 
     def _camera_error(self, message: str):
         self._capturing = False
-        operation = self._active_operation()
-        if operation is not None:
-            self._operation_restore_video = False
-            operation.abort(message, stop_board=True)
-            return
-        if self._series_output is not None:
-            self._finish_photo_series(f"Сумма фото прервана: {message}")
+        if self._abort_active_camera_work(message):
             return
         self._stop_video(restore_photo=True)
         self.camera_status.setText(message)

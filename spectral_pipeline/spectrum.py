@@ -1,4 +1,12 @@
-"""Produce a wavelength-labelled spectrum and numerical RGB profile from an image series."""
+"""Построение спектра, поиск пиков и сохранение результата в PNG и CSV.
+
+Основные этапы (`build_spectrum`):
+1. Сшивка кадров серии с учётом калибровки и формата `sum_rgb_uint16`.
+2. Перевод координат в длины волн λ(q) и проверка монотонности.
+3. Детекция пиков по ненормированному RGB-сигналу (`_detect_segment_peaks`) с робастной
+   оценкой шума MAD и слиянием неразрешённых подпиков на широких линиях (`_merge_unresolved_peaks`).
+4. Отрисовка цветной полосы спектра и графика интенсивности (`draw_spectrum`) и выгрузка CSV.
+"""
 
 import argparse
 import csv
@@ -14,8 +22,11 @@ from .frames import scan_metadata, scan_sources
 DEFAULT_PROMINENCE = 18.0
 
 
+# --- Поиск и группировка спектральных пиков ---
+
+
 def _valley_ratio(s_rgb, a, b, chan_thresh, pad) -> float:
-    """Smallest pedestal-adjusted valley-to-peak ratio across active channels and total intensity."""
+    """Минимальное отношение глубины провала к высоте пиков по суммарной яркости и каналам RGB."""
     n = len(s_rgb)
     lo = max(0, a - pad)
     hi = min(n, b + pad + 1)
@@ -35,34 +46,29 @@ def _valley_ratio(s_rgb, a, b, chan_thresh, pad) -> float:
 
 
 def _is_wing_peak(tot, fwhm_map, seg_nm, a, b, min_excess, dnm) -> bool:
-    """Detect a sharp optical line riding on the steep decaying wing of a brighter line."""
+    """Определяет узкую линию, сидящую на спадающем крыле более яркого пика."""
     if abs(float(seg_nm[b] - seg_nm[a])) < 0.80:
         return False
     n = len(tot)
     v = int(a + np.argmin(tot[a : b + 1]))
     min_fwhm = max(0.25, 2.5 * dnm)
     step = max(4, round(1.0 / dnm))
+
+    def exceeds_wing(sat: int, left_idx: int, right_idx: int) -> bool:
+        wing = tot[left_idx] + (sat - left_idx) / (right_idx - left_idx) * (tot[right_idx] - tot[left_idx])
+        return (tot[sat] - wing) >= max(min_excess, 0.16 * wing)
+
     if tot[a] >= 1.35 * tot[b] and v < b:
-        if fwhm_map[b] < min_fwhm:
-            return False
         r = min(n - 1, b + max(b - v, step))
-        if r <= b or tot[r] >= 0.68 * tot[v]:
-            return False
-        wing = tot[v] + (b - v) / (r - v) * (tot[r] - tot[v])
-        return (tot[b] - wing) >= max(min_excess, 0.16 * wing)
+        return fwhm_map[b] >= min_fwhm and r > b and tot[r] < 0.68 * tot[v] and exceeds_wing(b, v, r)
     if tot[b] >= 1.35 * tot[a] and a < v:
-        if fwhm_map[a] < min_fwhm:
-            return False
         l = max(0, a - max(v - a, step))
-        if l >= a or tot[l] >= 0.68 * tot[v]:
-            return False
-        wing = tot[l] + (a - l) / (v - l) * (tot[v] - tot[l])
-        return (tot[a] - wing) >= max(min_excess, 0.16 * wing)
+        return fwhm_map[a] >= min_fwhm and l < a and tot[l] < 0.68 * tot[v] and exceeds_wing(a, l, v)
     return False
 
 
 def _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh, seg_nm, dnm, max_valley_ratio=0.50) -> list[float]:
-    """Merge unresolved sub-peaks on wide lines into one centered position."""
+    """Объединяет неразрешённые подпики широких линий в один взвешенный центр."""
     if not len(raw_peaks):
         return []
     widths = peak_widths(score, raw_peaks, rel_height=0.5)[0] * dnm
@@ -103,8 +109,28 @@ def _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh, seg_nm, dnm, m
     return centers
 
 
+def _detect_segment_peaks(seg, seg_nm, *, dnm, distance, noise_wlen, peak_wlen, smooth_sigma, sqrt_div, prominence):
+    """Ищет пики на одном непрерывном покрытом сегменте по ненормированному RGB-сигналу."""
+    s_rgb = gaussian_filter1d(seg, smooth_sigma, axis=0) if smooth_sigma >= 0.25 and len(seg) >= 5 else seg
+    if len(s_rgb) >= 9:
+        # Вычитаем медианный фон и оцениваем σ шума каждого канала через робастный MAD.
+        med_size = min(noise_wlen | 1, len(s_rgb) - (1 - len(s_rgb) % 2))
+        bg_rgb = np.stack([median_filter(s_rgb[:, c], size=med_size) for c in range(3)], axis=1)
+        res_rgb = s_rgb - bg_rgb
+        mads = np.array([1.4826 * np.median(np.abs(res_rgb[:, c] - np.median(res_rgb[:, c]))) for c in range(3)], dtype=np.float64)
+    else:
+        mads = np.zeros(3, dtype=np.float64)
+    chan_thresh = np.maximum((prominence / 6.0) * sqrt_div, 14.0 * mads)
+    score = np.linalg.norm(np.maximum(s_rgb, 0.0) / chan_thresh[None, :], axis=1)
+    raw_peaks, _ = find_peaks(score, prominence=1.0, distance=distance, wlen=min(peak_wlen, max(3, len(s_rgb))))
+    return _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh, seg_nm, dnm)
+
+
+# --- Сборка спектра и экспорт ---
+
+
 def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMINENCE, extrapolate=False):
-    """Return sample positions, wavelengths, coverage, RGB strip and measured peaks."""
+    """Возвращает словарь с координатами, длинами волн, RGB-профилем, изображением и пиками."""
     if samples < 3 or not np.isfinite(prominence) or prominence <= 0:
         raise ValueError("Use at least three samples and a positive, finite prominence")
     scan = Path(scan)
@@ -121,7 +147,7 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
         relevant = {position: names for position, names in groups.items() if position < upper and position + span > lower}
         if lower >= upper or not relevant:
             raise ValueError("The scan has no coverage inside the chosen calibration range")
-        # Decode and stitch one actual position at a time; large scans need not be held in memory.
+        # Декодируем и сшиваем по одной фактической позиции за раз, не держа всю серию в памяти.
         frames = describe_scan(relevant, read, profiles=False, image_format=image_format)
         q, signal, image, covered = stitch(
             scan.stem, frames, calibration, samples, bounds=(lower, upper), signal_scale=frame_divisor,
@@ -135,7 +161,7 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
         raise ValueError("The wavelength calibration must be monotonic over the scan")
     peak_positions = []
     changes = np.flatnonzero(np.diff(np.r_[False, valid, False]))
-    # Detect lines on the un-averaged sum16 signal before normalizing to per-frame DN.
+    # Ищем линии на неусреднённом сигнале sum16 до нормировки к яркости одного кадра.
     dnm = abs(nm[-1] - nm[0]) / (samples - 1)
     distance = max(1, round(0.15 / dnm))
     noise_wlen = max(5, round(2.0 / dnm))
@@ -143,21 +169,13 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
     smooth_sigma = min(0.7, 0.035 / dnm)
     sqrt_div = float(np.sqrt(frame_divisor))
     for start, stop in changes.reshape(-1, 2):
-        seg = rgb_raw[start:stop]
-        s_rgb = gaussian_filter1d(seg, smooth_sigma, axis=0) if smooth_sigma >= 0.25 and len(seg) >= 5 else seg
-        if len(s_rgb) >= 9:
-            med_size = min(noise_wlen | 1, len(s_rgb) - (1 - len(s_rgb) % 2))
-            bg_rgb = np.stack([median_filter(s_rgb[:, c], size=med_size) for c in range(3)], axis=1)
-            res_rgb = s_rgb - bg_rgb
-            mads = np.array([1.4826 * np.median(np.abs(res_rgb[:, c] - np.median(res_rgb[:, c]))) for c in range(3)], dtype=np.float64)
-        else:
-            mads = np.zeros(3, dtype=np.float64)
-        chan_thresh = np.maximum((prominence / 6.0) * sqrt_div, 14.0 * mads)
-        score = np.linalg.norm(np.maximum(s_rgb, 0.0) / chan_thresh[None, :], axis=1)
-        raw_peaks, _ = find_peaks(score, prominence=1.0, distance=distance, wlen=min(peak_wlen, max(3, len(s_rgb))))
-        peak_positions.extend(
-            start + center for center in _merge_unresolved_peaks(raw_peaks, s_rgb, score, chan_thresh, nm[start:stop], dnm)
+        centers_in_seg = _detect_segment_peaks(
+            rgb_raw[start:stop], nm[start:stop],
+            dnm=dnm, distance=distance, noise_wlen=noise_wlen,
+            peak_wlen=peak_wlen, smooth_sigma=smooth_sigma,
+            sqrt_div=sqrt_div, prominence=prominence,
         )
+        peak_positions.extend(start + center for center in centers_in_seg)
     rgb = rgb_raw / frame_divisor
     centers = np.interp(peak_positions, np.arange(samples), q)
     return {
@@ -169,6 +187,7 @@ def build_spectrum(scan, calibration, *, samples=4096, prominence=DEFAULT_PROMIN
 
 
 def write_spectrum_csv(path, spectrum):
+    """Сохраняет таблицу спектра (позиция, длина волны, R/G/B и флаги покрытия)."""
     with Path(path).open("w", encoding="utf-8", newline="") as file:
         writer = csv.writer(file)
         writer.writerow(["position", "wavelength_nm", "r_dn", "g_dn", "b_dn", "covered", "extrapolated"])
@@ -180,9 +199,25 @@ def write_spectrum_csv(path, spectrum):
                              int(covered), int(extrapolated)])
 
 
-def draw_spectrum(path, spectrum, title="Спектр"):
-    from matplotlib.figure import Figure
+def _wavelength_ticks(nm, q):
+    """Вычисляет позиции и подписи делений шкалы длин волн с шагом 10 нм."""
     from matplotlib.ticker import MaxNLocator
+
+    first_tick = np.ceil(nm.min() / 10.0) * 10.0
+    last_tick = np.floor(nm.max() / 10.0) * 10.0
+    ticks = np.arange(first_tick, last_tick + 0.5, 10.0) if last_tick >= first_tick else np.array([])
+    if len(ticks) < 2:
+        ticks = MaxNLocator(nbins=8).tick_values(nm.min(), nm.max())
+        ticks = ticks[(ticks >= nm.min()) & (ticks <= nm.max())]
+    order = slice(None) if nm[-1] > nm[0] else slice(None, None, -1)
+    tick_positions = np.interp(ticks, nm[order], q[order])
+    tick_labels = [f"{v:g}".replace(".", ",") for v in ticks]
+    return tick_positions, tick_labels
+
+
+def draw_spectrum(path, spectrum, title="Спектр"):
+    """Рисует полосу спектра, подписи найденных пиков (в 3 яруса) и график интенсивности."""
+    from matplotlib.figure import Figure
 
     q = spectrum["position"]
     nm = spectrum["wavelength_nm"]
@@ -193,18 +228,7 @@ def draw_spectrum(path, spectrum, title="Спектр"):
     axes.set(xlim=(q[0], q[-1]), yticks=[])
     fig.text(0.07, 0.955, title, fontsize=21, color="#102133")
 
-    def format_nm(value):
-        return f"{value:g}".replace(".", ",")
-
-    first_tick = np.ceil(nm.min() / 10.0) * 10.0
-    last_tick = np.floor(nm.max() / 10.0) * 10.0
-    ticks = np.arange(first_tick, last_tick + 0.5, 10.0) if last_tick >= first_tick else np.array([])
-    if len(ticks) < 2:
-        ticks = MaxNLocator(nbins=8).tick_values(nm.min(), nm.max())
-        ticks = ticks[(ticks >= nm.min()) & (ticks <= nm.max())]
-    order = slice(None) if nm[-1] > nm[0] else slice(None, None, -1)
-    tick_positions = np.interp(ticks, nm[order], q[order])
-    tick_labels = [format_nm(v) for v in ticks]
+    tick_positions, tick_labels = _wavelength_ticks(nm, q)
 
     top = axes.secondary_xaxis("top")
     top.set_xlabel("Длина волны в воздухе, нм", labelpad=8)

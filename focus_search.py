@@ -1,14 +1,16 @@
-"""Search for the position with the highest measured sharpness."""
+"""Поиск позиции матрицы с максимальной резкостью (грубый и уточняющие проходы)."""
 
 import math
 
 
 FINE_STEP = 50
-COARSE_DROP_FRACTION = 0.5
-COARSE_MISSES_LIMIT = 3
+COARSE_DROP_FRACTION = 0.5   # Доля от пика резкости, после которой грубый проход завершается
+COARSE_MISSES_LIMIT = 3      # Число пустых точек подряд для раннего останова грубого прохода
 
 
 class FocusSearch:
+    """Генератор позиций матрицы для поиска максимума резкости методом сужающихся сеток."""
+
     def __init__(
         self, minimum: int, maximum: int, coarse_step: int, *,
         refinements=(FINE_STEP,), descending=False, stop_coarse_early=False, stop_on_misses=True,
@@ -30,10 +32,12 @@ class FocusSearch:
 
     @property
     def best_position(self) -> int | None:
+        """Позиция матрицы с наибольшей измеренной резкостью (или None, если сигнала нет)."""
         measured = ((score, position) for position, score in self._scores.items() if score is not None)
         return max(measured, key=lambda sample: sample[0], default=(None, None))[1]
 
     def next_position(self) -> int | None:
+        """Возвращает следующую непроверенную позицию или переключается на более мелкий шаг."""
         if self._pending is not None:
             return self._pending
         for position in self._positions:
@@ -41,6 +45,7 @@ class FocusSearch:
                 self._pending = position
                 return position
 
+        # Грубый проход завершён: уточняем в окне ±предыдущий шаг вокруг лучшей точки.
         self._coarse_misses = None
         best = self.best_position
         step = next(self._refinements, None)
@@ -54,6 +59,7 @@ class FocusSearch:
         return self.next_position()
 
     def record(self, position: int, score: float | None) -> None:
+        """Сохраняет оценку резкости и при необходимости досрочно завершает грубый проход."""
         if self._pending is None or self._pending != position:
             raise ValueError("Focus score does not match the requested position")
         if score is not None and (not math.isfinite(score) or score < 0):
