@@ -1,23 +1,21 @@
 #ifndef CMD_H
 #define CMD_H
 
+/**
+ * @file cmd.h
+ * @brief Текстовый командный интерфейс по Serial (UART/USB).
+ *
+ * Парсит входящие строки, сопоставляет имя команды с таблицей обработчиков
+ * в cmd.cpp и отправляет текстовые ответы обратно в Serial.
+ */
+
 #include <Arduino.h>
-#include "motors.h"
 
-typedef void (*cmd_handler_t)(char *args, void *context);
-
-typedef struct {
-    const char *text_cmd;
-    cmd_handler_t handler;
-    void *context;
-    const char *text_help;
-} Cmd_t;
-
-#define CMD_COUNT 24 // Общее количество зарегистрированных текстовых команд
-
-// extern Cmd_t commands[CMD_COUNT];
-
+// Неблокирующее чтение байт из Serial; вызывается в loop() и внутри циклов
+// ожидания HOME/HOMEM, чтобы во время поиска нуля работала команда STOP.
 void serial_poll(void);
+
+// Разбор и выполнение одной или нескольких строк команд (разделитель CR/LF).
 void process_cmd(char *cmd);
 
 #endif // CMD_H

@@ -1,59 +1,39 @@
+/**
+ * @file motors.cpp
+ * @brief Реализация управления шаговыми двигателями, энкодером и концевиками.
+ *
+ * Подсистемы модуля:
+ *   1. Питание драйверов (EN): раздельное автовключение при движении и
+ *      автоотключение через MOTOR_IDLE_DISABLE_MS мс простоя (убирает гул и нагрев).
+ *   2. Энкодер призмы: аппаратная фильтрация QuadEncoder + программный гистерезис.
+ *   3. Концевики и автоотъезд: независимая неблокирующая защита для призмы и
+ *      матрицы; при штатном завершении отъезда флаг run_flag сохраняется.
+ *   4. Поиск нуля: HOME (призма, 4 этапа с доездом по энкодеру) и HOMEM
+ *      (матрица, 3 этапа с отъездом на MATRIX_LIMIT_BACKOFF_STEPS шагов).
+ *   5. Позиционирование призмы по энкодеру (SETPE / MOVPE): неблокирующий доезд
+ *      с автопереключением на микрошаг 1/16 вблизи цели и таймаутом заклинивания.
+ *   6. Масштабирование микрошага призмы (MS 0/1) и ограничение хода матрицы 0..7400.
+ */
+
 #include "motors.h"
 #include "cmd.h"
 
-// --- Инициализация аппаратного энкодера ---
+// ==========================================================================
+// Объекты периферии и внутреннее состояние
+// ==========================================================================
+
 QuadEncoder prismEncoder(PRISM_ENC_CHANNEL, PRISM_ENC_PIN_A, PRISM_ENC_PIN_B, PRISM_ENC_PULLUPS);
 
-// --- Инициализация моторов (Режим, STEP, DIR) ---
 AccelStepper prismMotor(AccelStepper::DRIVER, PRISM_MOTOR_STEP, PRISM_MOTOR_DIR);
 AccelStepper matrixX(AccelStepper::DRIVER, MATRIX_X_STEP, MATRIX_X_DIR);
 AccelStepper matrixY(AccelStepper::DRIVER, MATRIX_Y_STEP, MATRIX_Y_DIR);
 
-int run_flag = 0;
-static int min_printed = 0;
-static int max_printed = 0;
-static int matrix_min_printed = 0;
+int run_flag = 0; // Общий флаг разрешения работы (управляется RUN 0/1 и STOP)
 
-enum LimitBackoffState {
-    BACKOFF_NONE = 0,
-    BACKOFF_FROM_MIN,
-    BACKOFF_FROM_MAX
-};
+static int prism_ms_state = PRISM_MS_COARSE; // Текущий режим микрошага призмы (0 или 1)
+static bool homing_active = false;           // Защита от повторного входа в HOME/HOMEM
 
-static LimitBackoffState backoff_state = BACKOFF_NONE;
-static unsigned long backoff_start_ms = 0;
-static unsigned long backoff_release_ms = 0;
-
-enum MatrixBackoffState {
-    MATRIX_BACKOFF_NONE = 0,
-    MATRIX_BACKOFF_WAIT_RELEASE,
-    MATRIX_BACKOFF_CLEAR_STEPS
-};
-
-static MatrixBackoffState matrix_backoff_state = MATRIX_BACKOFF_NONE;
-static unsigned long matrix_backoff_start_ms = 0;
-static unsigned long matrix_backoff_release_ms = 0;
-static bool matrix_backoff_speed_saved = false;
-static float matrix_backoff_prev_max_x = MATRIX_X_DEFAULT_SPEED;
-static float matrix_backoff_prev_max_y = MATRIX_Y_DEFAULT_SPEED;
-
-static long enc_filtered_pos = 0;
-static int enc_last_dir = 0; // -1, 0, +1
-static int prism_ms_state = PRISM_MS_COARSE;
-
-static bool prism_set_pending = false;
-static bool prism_enc_move_active = false;
-static long prism_enc_target = 0;
-static int prism_enc_prev_ms = PRISM_MS_COARSE;
-static bool prism_enc_ms_saved = false;
-static int prism_enc_dir = 0;
-static long prism_enc_last_raw = 0;
-static unsigned long prism_enc_last_progress_ms = 0;
-static bool matrix_set_pending = false;
-static bool matrix_x_set_pending = false;
-static bool matrix_y_set_pending = false;
-static bool homing_active = false;
-
+// Состояние питания одного драйвера (пин EN, active LOW).
 typedef struct {
     int en_pin;
     bool enabled;
@@ -65,13 +45,86 @@ static DriverPowerState prism_drv    = {PRISM_MOTOR_EN, false, false, 0};
 static DriverPowerState matrix_x_drv = {MATRIX_X_EN,    false, false, 0};
 static DriverPowerState matrix_y_drv = {MATRIX_Y_EN,    false, false, 0};
 
-// --------------------------------------------------------------------------
+// Состояние программного фильтра гистерезиса энкодера.
+typedef struct {
+    long pos;
+    int last_dir; // -1, 0, +1
+} EncFilterState;
+
+static EncFilterState enc_filter = {0, 0};
+
+// Состояние автоотъезда призмы от концевиков MIN / MAX.
+enum LimitBackoffState {
+    BACKOFF_NONE = 0,
+    BACKOFF_FROM_MIN,
+    BACKOFF_FROM_MAX
+};
+
+typedef struct {
+    LimitBackoffState state;
+    unsigned long start_ms;
+    unsigned long release_ms; // Момент начала устойчивого размыкания концевика
+    int min_printed;          // Антиспам сообщений при RUN 0
+    int max_printed;
+} PrismBackoffState;
+
+static PrismBackoffState prism_backoff = {BACKOFF_NONE, 0, 0, 0, 0};
+
+// Состояние двухэтапного автоотъезда матрицы от MATRIX_MIN_SWITCH.
+enum MatrixBackoffState {
+    MATRIX_BACKOFF_NONE = 0,
+    MATRIX_BACKOFF_WAIT_RELEASE, // Едем в "+" до устойчивого размыкания кнопки
+    MATRIX_BACKOFF_CLEAR_STEPS   // Доезжаем ещё MATRIX_LIMIT_BACKOFF_STEPS шагов в "+"
+};
+
+typedef struct {
+    MatrixBackoffState state;
+    unsigned long start_ms;
+    unsigned long release_ms;
+    int min_printed;
+    bool speed_saved;
+    float prev_max_x;
+    float prev_max_y;
+} MatrixBackoffStateData;
+
+static MatrixBackoffStateData matrix_backoff = {
+    MATRIX_BACKOFF_NONE, 0, 0, 0, false,
+    MATRIX_X_DEFAULT_SPEED, MATRIX_Y_DEFAULT_SPEED
+};
+
+// Состояние активного позиционирования призмы по энкодеру (SETPE / MOVPE).
+typedef struct {
+    bool active;
+    long target;
+    int prev_ms;                    // Исходный режим MS до входа в зону точного доезда
+    bool ms_saved;
+    int dir;                        // Текущее направление движения (-1, 0, +1)
+    long last_raw;                  // Последнее сырое показание энкодера для контроля прогресса
+    unsigned long last_progress_ms;
+} PrismEncMoveState;
+
+static PrismEncMoveState prism_enc = {false, 0, PRISM_MS_COARSE, false, 0, 0, 0};
+
+// Флаги ожидания вывода сообщения "reached target" после завершения движения по шагам.
+typedef struct {
+    bool prism;
+    bool matrix;
+    bool x;
+    bool y;
+} TargetPendingState;
+
+static TargetPendingState pending = {false, false, false, false};
+
+// ==========================================================================
+// 1. Управление питанием драйверов (автоотключение при простое)
+// ==========================================================================
+
 static void driver_enable(DriverPowerState &drv) {
     drv.idle_timing = false;
     if (!drv.enabled) {
         digitalWriteFast(drv.en_pin, DRIVER_EN_ON);
         drv.enabled = true;
-        delayMicroseconds(DRIVER_WAKEUP_US);
+        delayMicroseconds(DRIVER_WAKEUP_US); // Короткая пауза перед первым STEP
     }
 }
 
@@ -82,29 +135,34 @@ static void driver_disable(DriverPowerState &drv) {
     drv.idle_since_ms = 0;
 }
 
+// Включает драйвер при active == true или отключает его после задержки простоя.
 static void driver_update_power(DriverPowerState &drv, bool active) {
     if (active) {
         driver_enable(drv);
-    } else if (drv.enabled) {
-        if (MOTOR_IDLE_DISABLE_MS == 0) {
-            driver_disable(drv);
-        } else if (!drv.idle_timing) {
-            drv.idle_timing = true;
-            drv.idle_since_ms = millis();
-        } else if (millis() - drv.idle_since_ms >= MOTOR_IDLE_DISABLE_MS) {
-            driver_disable(drv);
-        }
+        return;
+    }
+    if (!drv.enabled) {
+        return;
+    }
+    if (MOTOR_IDLE_DISABLE_MS == 0) {
+        driver_disable(drv);
+    } else if (!drv.idle_timing) {
+        drv.idle_timing = true;
+        drv.idle_since_ms = millis();
+    } else if (millis() - drv.idle_since_ms >= MOTOR_IDLE_DISABLE_MS) {
+        driver_disable(drv);
     }
 }
 
-// --------------------------------------------------------------------------
+// ==========================================================================
+// 2. Вспомогательные функции осей, координат и антидребезга
+// ==========================================================================
+
+// Деление со стандартным математическим округлением (используется для MS 1/16).
 static long scale_steps_rounded(long steps, long divisor) {
     int64_t s = (int64_t)steps;
     int64_t d = (int64_t)divisor;
-    if (s >= 0) {
-        return (long)((s + d / 2) / d);
-    }
-    return (long)((s - d / 2) / d);
+    return (s >= 0) ? (long)((s + d / 2) / d) : (long)((s - d / 2) / d);
 }
 
 static long clamp_matrix_pos(int64_t pos) {
@@ -117,33 +175,99 @@ static long clamp_matrix_pos(int64_t pos) {
     return (long)pos;
 }
 
+// Вычисляет абсолютную цель оси матрицы и ограничивает её диапазоном 0..7400.
+static long compute_matrix_target(AccelStepper &motor, long value, bool is_relative, bool &clamped) {
+    int64_t raw = is_relative
+        ? ((int64_t)motor.currentPosition() + (int64_t)value)
+        : (int64_t)value;
+    long tgt = clamp_matrix_pos(raw);
+    clamped = (tgt != raw);
+    return tgt;
+}
+
+static void matrix_set_max_speed(float speed) {
+    matrixX.setMaxSpeed(speed);
+    matrixY.setMaxSpeed(speed);
+}
+
+static void matrix_set_speed(float speed) {
+    matrixX.setSpeed(speed);
+    matrixY.setSpeed(speed);
+}
+
+static void matrix_run_speed(void) {
+    matrixX.runSpeed();
+    matrixY.runSpeed();
+}
+
+static void matrix_run_speed_to_pos(void) {
+    matrixX.runSpeedToPosition();
+    matrixY.runSpeedToPosition();
+}
+
+static bool matrix_at_target(void) {
+    return matrixX.distanceToGo() == 0 && matrixY.distanceToGo() == 0;
+}
+
+// Возвращает true, когда концевик непрерывно разомкнут (HIGH) >= LIMIT_BACKOFF_CLEAR_MS мс.
+static bool switch_released_stable(int pin, unsigned long &release_ms) {
+    if (digitalRead(pin) == HIGH) {
+        if (release_ms == 0) {
+            release_ms = millis();
+        } else if (millis() - release_ms >= LIMIT_BACKOFF_CLEAR_MS) {
+            return true;
+        }
+    } else {
+        release_ms = 0;
+    }
+    return false;
+}
+
+static void prism_encoder_zero(void) {
+    prismEncoder.write(0);
+    enc_filter.pos = 0;
+    enc_filter.last_dir = 0;
+}
+
 static void prism_enc_cancel(void) {
-    prism_enc_move_active = false;
-    prism_enc_dir = 0;
-    if (prism_enc_ms_saved) {
-        prism_enc_ms_saved = false;
-        motor_set_ms(prism_enc_prev_ms);
+    prism_enc.active = false;
+    prism_enc.dir = 0;
+    if (prism_enc.ms_saved) {
+        prism_enc.ms_saved = false;
+        motor_set_ms(prism_enc.prev_ms);
     }
 }
 
 static void prism_halt_now(void) {
     prismMotor.setCurrentPosition(prismMotor.currentPosition());
-    prism_set_pending = false;
+    pending.prism = false;
     prism_enc_cancel();
 }
 
 static void matrix_halt_now(void) {
     matrixX.setCurrentPosition(matrixX.currentPosition());
     matrixY.setCurrentPosition(matrixY.currentPosition());
-    matrix_set_pending = false;
-    matrix_x_set_pending = false;
-    matrix_y_set_pending = false;
+    pending.matrix = false;
+    pending.x = false;
+    pending.y = false;
 }
 
-static void prism_encoder_zero(void) {
-    prismEncoder.write(0);
-    enc_filtered_pos = 0;
-    enc_last_dir = 0;
+static void print_prism_reached(void) {
+    Serial.print("Prism reached target: STEP=");
+    Serial.print(motor_get_step(STP_PRISM));
+    Serial.print(", ENC=");
+    Serial.println(motor_get_encoder());
+}
+
+// ==========================================================================
+// 3. Неблокирующий автоотъезд от концевиков
+// ==========================================================================
+
+static void prism_backoff_clear(void) {
+    prism_backoff.state = BACKOFF_NONE;
+    prism_backoff.release_ms = 0;
+    prism_backoff.min_printed = 0;
+    prism_backoff.max_printed = 0;
 }
 
 static void start_limit_backoff(LimitBackoffState state, const char *limit_name, float speed) {
@@ -154,13 +278,13 @@ static void start_limit_backoff(LimitBackoffState state, const char *limit_name,
     prism_halt_now();
     driver_enable(prism_drv);
     prismMotor.setSpeed(speed);
-    backoff_state = state;
-    backoff_start_ms = millis();
-    backoff_release_ms = 0;
+    prism_backoff.state = state;
+    prism_backoff.start_ms = millis();
+    prism_backoff.release_ms = 0;
 }
 
 static void update_limit_backoff(void) {
-    bool is_min = (backoff_state == BACKOFF_FROM_MIN);
+    bool is_min = (prism_backoff.state == BACKOFF_FROM_MIN);
     int active_pin = is_min ? PRISM_MIN_SWITCH : PRISM_MAX_SWITCH;
     int opposite_pin = is_min ? PRISM_MAX_SWITCH : PRISM_MIN_SWITCH;
     const char *active_name = is_min ? "MIN" : "MAX";
@@ -171,131 +295,109 @@ static void update_limit_backoff(void) {
         Serial.print(opposite_name);
         Serial.println(" triggered during backoff!");
         prism_halt_now();
-        backoff_state = BACKOFF_NONE;
-        backoff_release_ms = 0;
-        min_printed = 0;
-        max_printed = 0;
+        prism_backoff_clear();
         motor_stop();
         return;
     }
 
-    if (millis() - backoff_start_ms >= LIMIT_BACKOFF_TIMEOUT_MS) {
+    if (millis() - prism_backoff.start_ms >= LIMIT_BACKOFF_TIMEOUT_MS) {
         Serial.print("ERROR: Backoff timeout from limit switch ");
         Serial.print(active_name);
         Serial.println("!");
         prism_halt_now();
-        backoff_state = BACKOFF_NONE;
-        backoff_release_ms = 0;
-        min_printed = 0;
-        max_printed = 0;
+        prism_backoff_clear();
         motor_stop();
         return;
     }
 
-    if (digitalRead(active_pin) == HIGH) {
-        if (backoff_release_ms == 0) {
-            backoff_release_ms = millis();
-        } else if (millis() - backoff_release_ms >= LIMIT_BACKOFF_CLEAR_MS) {
-            prism_halt_now();
-            backoff_state = BACKOFF_NONE;
-            backoff_release_ms = 0;
-            min_printed = 0;
-            max_printed = 0;
-            Serial.print("Backoff from limit switch ");
-            Serial.print(active_name);
-            Serial.println(" complete.");
-            return;
-        }
-    } else {
-        backoff_release_ms = 0;
+    if (switch_released_stable(active_pin, prism_backoff.release_ms)) {
+        prism_halt_now();
+        prism_backoff_clear();
+        // motor_stop() не вызывается намеренно: состояние run_flag сохраняется как до нажатия.
+        Serial.print("Backoff from limit switch ");
+        Serial.print(active_name);
+        Serial.println(" complete.");
+        return;
     }
 
     prismMotor.runSpeed();
 }
 
 static void restore_matrix_backoff_speed(void) {
-    if (matrix_backoff_speed_saved) {
-        matrixX.setMaxSpeed(matrix_backoff_prev_max_x);
-        matrixY.setMaxSpeed(matrix_backoff_prev_max_y);
-        matrix_backoff_speed_saved = false;
+    if (matrix_backoff.speed_saved) {
+        matrixX.setMaxSpeed(matrix_backoff.prev_max_x);
+        matrixY.setMaxSpeed(matrix_backoff.prev_max_y);
+        matrix_backoff.speed_saved = false;
     }
+}
+
+static void matrix_backoff_clear(void) {
+    matrix_backoff.state = MATRIX_BACKOFF_NONE;
+    matrix_backoff.release_ms = 0;
+    matrix_backoff.min_printed = 0;
+    restore_matrix_backoff_speed();
 }
 
 static void start_matrix_limit_backoff(void) {
     Serial.println("Limit switch MATRIX_MIN triggered! Backing off...");
 
-    if (!matrix_backoff_speed_saved) {
-        matrix_backoff_prev_max_x = matrixX.maxSpeed();
-        matrix_backoff_prev_max_y = matrixY.maxSpeed();
-        matrix_backoff_speed_saved = true;
+    if (!matrix_backoff.speed_saved) {
+        matrix_backoff.prev_max_x = matrixX.maxSpeed();
+        matrix_backoff.prev_max_y = matrixY.maxSpeed();
+        matrix_backoff.speed_saved = true;
     }
 
     matrix_halt_now();
     driver_enable(matrix_x_drv);
     driver_enable(matrix_y_drv);
-    matrixX.setMaxSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-    matrixY.setMaxSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-    matrixX.setSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-    matrixY.setSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-    matrix_backoff_state = MATRIX_BACKOFF_WAIT_RELEASE;
-    matrix_backoff_start_ms = millis();
-    matrix_backoff_release_ms = 0;
+    matrix_set_max_speed(MATRIX_LIMIT_BACKOFF_SPEED);
+    matrix_set_speed(MATRIX_LIMIT_BACKOFF_SPEED);
+    matrix_backoff.state = MATRIX_BACKOFF_WAIT_RELEASE;
+    matrix_backoff.start_ms = millis();
+    matrix_backoff.release_ms = 0;
 }
 
 static void update_matrix_limit_backoff(void) {
-    if (millis() - matrix_backoff_start_ms >= LIMIT_BACKOFF_TIMEOUT_MS) {
+    if (millis() - matrix_backoff.start_ms >= LIMIT_BACKOFF_TIMEOUT_MS) {
         Serial.println("ERROR: Backoff timeout from limit switch MATRIX_MIN!");
         matrix_halt_now();
-        matrix_backoff_state = MATRIX_BACKOFF_NONE;
-        matrix_backoff_release_ms = 0;
-        matrix_min_printed = 0;
-        restore_matrix_backoff_speed();
+        matrix_backoff_clear();
         motor_stop();
         return;
     }
 
-    if (matrix_backoff_state == MATRIX_BACKOFF_WAIT_RELEASE) {
-        if (digitalRead(MATRIX_MIN_SWITCH) == HIGH) {
-            if (matrix_backoff_release_ms == 0) {
-                matrix_backoff_release_ms = millis();
-            } else if (millis() - matrix_backoff_release_ms >= LIMIT_BACKOFF_CLEAR_MS) {
-                matrix_halt_now();
-                matrixX.move(MATRIX_LIMIT_BACKOFF_STEPS);
-                matrixY.move(MATRIX_LIMIT_BACKOFF_STEPS);
-                matrixX.setSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-                matrixY.setSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-                matrix_backoff_state = MATRIX_BACKOFF_CLEAR_STEPS;
-                matrix_backoff_start_ms = millis();
-                matrix_backoff_release_ms = 0;
-                return;
-            }
-        } else {
-            matrix_backoff_release_ms = 0;
+    if (matrix_backoff.state == MATRIX_BACKOFF_WAIT_RELEASE) {
+        if (switch_released_stable(MATRIX_MIN_SWITCH, matrix_backoff.release_ms)) {
+            matrix_halt_now();
+            matrixX.move(MATRIX_LIMIT_BACKOFF_STEPS);
+            matrixY.move(MATRIX_LIMIT_BACKOFF_STEPS);
+            matrix_set_speed(MATRIX_LIMIT_BACKOFF_SPEED);
+            matrix_backoff.state = MATRIX_BACKOFF_CLEAR_STEPS;
+            matrix_backoff.start_ms = millis();
+            matrix_backoff.release_ms = 0;
+            return;
         }
-
-        matrixX.runSpeed();
-        matrixY.runSpeed();
-    } else if (matrix_backoff_state == MATRIX_BACKOFF_CLEAR_STEPS) {
+        matrix_run_speed();
+    } else if (matrix_backoff.state == MATRIX_BACKOFF_CLEAR_STEPS) {
+        // Повторное нажатие во время доезда перезапускает отъезд с первого этапа.
         if (digitalRead(MATRIX_MIN_SWITCH) == LOW) {
             start_matrix_limit_backoff();
             return;
         }
-
-        matrixX.runSpeedToPosition();
-        matrixY.runSpeedToPosition();
-
-        if (matrixX.distanceToGo() == 0 && matrixY.distanceToGo() == 0) {
+        matrix_run_speed_to_pos();
+        if (matrix_at_target()) {
             matrix_halt_now();
-            matrix_backoff_state = MATRIX_BACKOFF_NONE;
-            matrix_backoff_release_ms = 0;
-            matrix_min_printed = 0;
-            restore_matrix_backoff_speed();
+            matrix_backoff_clear();
+            // run_flag сохраняется как до нажатия; драйверы отключатся по простою.
             Serial.println("Backoff from limit switch MATRIX_MIN complete.");
         }
     }
 }
 
-// --------------------------------------------------------------------------
+// ==========================================================================
+// 4. Инициализация, старт и остановка
+// ==========================================================================
+
 void motor_init(void) {
     pinMode(PRISM_MIN_SWITCH, INPUT);
     pinMode(PRISM_MAX_SWITCH, INPUT);
@@ -306,12 +408,13 @@ void motor_init(void) {
     pinMode(MATRIX_Y_EN, OUTPUT);
 
     motor_set_ms(PRISM_MS_COARSE);
-    matrix_backoff_speed_saved = false;
-    prism_enc_move_active = false;
-    prism_enc_ms_saved = false;
-    prism_enc_dir = 0;
+    matrix_backoff.speed_saved = false;
+    prism_enc.active = false;
+    prism_enc.ms_saved = false;
+    prism_enc.dir = 0;
     motor_stop();
 
+    // Настройка аппаратного квадратурного энкодера и его входного фильтра.
     prismEncoder.setInitConfig();
     prismEncoder.EncConfig.filterCount = PRISM_ENC_FILTER_COUNT;
     prismEncoder.EncConfig.filterSamplePeriod = PRISM_ENC_FILTER_PERIOD;
@@ -320,6 +423,7 @@ void motor_init(void) {
 
     prismMotor.setMaxSpeed(PRISM_DEFAULT_SPEED);
     prismMotor.setAcceleration(PRISM_DEFAULT_ACCEL);
+    // Инвертируем DIR обеих осей матрицы, чтобы концевик MIN находился в отрицательном направлении.
     matrixX.setPinsInverted(true, false, false);
     matrixY.setPinsInverted(true, false, false);
     matrixX.setMaxSpeed(MATRIX_X_DEFAULT_SPEED);
@@ -327,84 +431,76 @@ void motor_init(void) {
     matrixY.setMaxSpeed(MATRIX_Y_DEFAULT_SPEED);
     matrixY.setAcceleration(MATRIX_Y_DEFAULT_ACCEL);
 
-    min_printed = 0;
-    max_printed = 0;
-    matrix_min_printed = 0;
-    backoff_state = BACKOFF_NONE;
-    backoff_release_ms = 0;
-    matrix_backoff_state = MATRIX_BACKOFF_NONE;
-    matrix_backoff_release_ms = 0;
-    prism_set_pending = false;
-    matrix_set_pending = false;
-    matrix_x_set_pending = false;
-    matrix_y_set_pending = false;
+    prism_backoff_clear();
+    matrix_backoff_clear();
+    pending = {false, false, false, false};
 }
 
-// --------------------------------------------------------------------------
 void motor_start(void) {
     run_flag = 1;
-    if (prismMotor.distanceToGo() != 0 || prism_enc_move_active || backoff_state != BACKOFF_NONE) {
+    // Включаем только те драйверы, у которых есть активная задача движения.
+    if (prismMotor.distanceToGo() != 0 || prism_enc.active || prism_backoff.state != BACKOFF_NONE) {
         driver_enable(prism_drv);
     }
-    if (prism_enc_move_active) {
-        prism_enc_last_raw = prismEncoder.read();
-        prism_enc_last_progress_ms = millis();
+    if (prism_enc.active) {
+        prism_enc.last_raw = prismEncoder.read();
+        prism_enc.last_progress_ms = millis();
     }
-    if (matrixX.distanceToGo() != 0 || matrix_backoff_state != MATRIX_BACKOFF_NONE) {
+    if (matrixX.distanceToGo() != 0 || matrix_backoff.state != MATRIX_BACKOFF_NONE) {
         driver_enable(matrix_x_drv);
     }
-    if (matrixY.distanceToGo() != 0 || matrix_backoff_state != MATRIX_BACKOFF_NONE) {
+    if (matrixY.distanceToGo() != 0 || matrix_backoff.state != MATRIX_BACKOFF_NONE) {
         driver_enable(matrix_y_drv);
     }
 }
 
-// --------------------------------------------------------------------------
 void motor_stop(void) {
     driver_disable(prism_drv);
     driver_disable(matrix_x_drv);
     driver_disable(matrix_y_drv);
     run_flag = 0;
-    backoff_state = BACKOFF_NONE;
-    backoff_release_ms = 0;
-    matrix_backoff_state = MATRIX_BACKOFF_NONE;
-    matrix_backoff_release_ms = 0;
+    prism_backoff.state = BACKOFF_NONE;
+    prism_backoff.release_ms = 0;
+    matrix_backoff.state = MATRIX_BACKOFF_NONE;
+    matrix_backoff.release_ms = 0;
     restore_matrix_backoff_speed();
 }
 
-// --------------------------------------------------------------------------
 void motor_emergency_stop(void) {
     prism_halt_now();
     matrix_halt_now();
     motor_stop();
 }
 
+// ==========================================================================
+// 5. Неблокирующее обновление в loop()
+// ==========================================================================
+
+// Замкнутый контур позиционирования призмы по сырым показаниям энкодера.
 static void update_prism_encoder_move(void) {
     long raw = prismEncoder.read();
-    long err = prism_enc_target - raw;
+    long err = prism_enc.target - raw;
 
     bool reached = (err == 0) ||
                    (prism_ms_state == PRISM_MS_FINE &&
-                    ((prism_enc_dir > 0 && err < 0) || (prism_enc_dir < 0 && err > 0)));
-
+                    ((prism_enc.dir > 0 && err < 0) || (prism_enc.dir < 0 && err > 0)));
     if (reached) {
-        int done_dir = prism_enc_dir;
+        int done_dir = prism_enc.dir;
         prism_halt_now();
-        enc_filtered_pos = raw;
+        enc_filter.pos = raw;
         if (done_dir != 0) {
-            enc_last_dir = done_dir;
+            enc_filter.last_dir = done_dir;
         }
-        Serial.print("Prism reached target: STEP=");
-        Serial.print(motor_get_step(STP_PRISM));
-        Serial.print(", ENC=");
-        Serial.println(motor_get_encoder());
+        print_prism_reached();
         return;
     }
 
+    // Контроль заклинивания / обрыва энкодера.
     unsigned long now = millis();
-    if (raw != prism_enc_last_raw) {
-        prism_enc_last_raw = raw;
-        prism_enc_last_progress_ms = now;
-    } else if (now - prism_enc_last_progress_ms >= PRISM_ENC_STALL_TIMEOUT_MS) {
+    if (raw != prism_enc.last_raw) {
+        prism_enc.last_raw = raw;
+        prism_enc.last_progress_ms = now;
+    } else if (now - prism_enc.last_progress_ms >= PRISM_ENC_STALL_TIMEOUT_MS) {
         prism_halt_now();
         Serial.println("ERROR: Prism encoder move timeout!");
         return;
@@ -413,11 +509,12 @@ static void update_prism_encoder_move(void) {
     int dir = (err > 0) ? 1 : -1;
     long abs_err = (err > 0) ? err : -err;
 
+    // Вблизи цели автоматически переходим на микрошаг 1/16 и ограничиваем скорость.
     bool use_fine = (abs_err <= PRISM_ENC_FINE_ZONE);
     if (use_fine && prism_ms_state != PRISM_MS_FINE) {
-        if (!prism_enc_ms_saved) {
-            prism_enc_prev_ms = prism_ms_state;
-            prism_enc_ms_saved = true;
+        if (!prism_enc.ms_saved) {
+            prism_enc.prev_ms = prism_ms_state;
+            prism_enc.ms_saved = true;
         }
         motor_set_ms(PRISM_MS_FINE);
     }
@@ -429,146 +526,150 @@ static void update_prism_encoder_move(void) {
     float signed_spd = (dir > 0) ? spd : -spd;
 
     driver_enable(prism_drv);
-    if (prism_enc_dir != dir || prismMotor.speed() != signed_spd) {
+    if (prism_enc.dir != dir || prismMotor.speed() != signed_spd) {
         prismMotor.setSpeed(signed_spd);
-        prism_enc_dir = dir;
+        prism_enc.dir = dir;
     }
     prismMotor.runSpeed();
 }
 
-// --------------------------------------------------------------------------
-void motor_update(void) {
-    bool min_pressed = (digitalRead(PRISM_MIN_SWITCH) == LOW);
-    bool max_pressed = (digitalRead(PRISM_MAX_SWITCH) == LOW);
-    bool matrix_min_pressed = (digitalRead(MATRIX_MIN_SWITCH) == LOW);
+static void handle_prism_limit(bool pressed, int &printed_flag, LimitBackoffState state,
+                               const char *name, float speed) {
+    if (pressed) {
+        if (run_flag) {
+            printed_flag = 1;
+            start_limit_backoff(state, name, speed);
+        } else if (printed_flag == 0) {
+            Serial.print("Limit switch ");
+            Serial.print(name);
+            Serial.println(" triggered!");
+            prism_halt_now();
+            printed_flag = 1;
+        }
+    } else if (printed_flag == 1) {
+        printed_flag = 0;
+    }
+}
 
-    // --- Призма: концевики, неблокирующий отъезд и генерация шагов ---
-    if (backoff_state != BACKOFF_NONE) {
+// Возвращает false только при аварийном замыкании обоих концевиков призмы (ранний выход).
+static bool update_prism(bool min_pressed, bool max_pressed) {
+    if (prism_backoff.state != BACKOFF_NONE) {
         if (run_flag) {
             driver_enable(prism_drv);
             update_limit_backoff();
         } else {
-            backoff_state = BACKOFF_NONE;
-            backoff_release_ms = 0;
-            min_printed = 0;
-            max_printed = 0;
+            prism_backoff_clear();
         }
-    } else if (min_pressed && max_pressed) {
-        if (min_printed == 0 || max_printed == 0) {
+        return true;
+    }
+
+    if (min_pressed && max_pressed) {
+        if (prism_backoff.min_printed == 0 || prism_backoff.max_printed == 0) {
             Serial.println("ERROR: Both MIN and MAX limit switches triggered!");
-            min_printed = 1;
-            max_printed = 1;
+            prism_backoff.min_printed = 1;
+            prism_backoff.max_printed = 1;
         }
         prism_halt_now();
         if (run_flag) {
             motor_stop();
         }
-        return;
-    } else {
-        if (min_pressed) {
-            if (run_flag) {
-                min_printed = 1;
-                start_limit_backoff(BACKOFF_FROM_MIN, "MIN", LIMIT_BACKOFF_SPEED);
-            } else if (min_printed == 0) {
-                Serial.println("Limit switch MIN triggered!");
-                prism_halt_now();
-                min_printed = 1;
-            }
-        } else if (min_printed == 1) {
-            min_printed = 0;
-        }
-
-        if (max_pressed && backoff_state == BACKOFF_NONE) {
-            if (run_flag) {
-                max_printed = 1;
-                start_limit_backoff(BACKOFF_FROM_MAX, "MAX", -LIMIT_BACKOFF_SPEED);
-            } else if (max_printed == 0) {
-                Serial.println("Limit switch MAX triggered!");
-                prism_halt_now();
-                max_printed = 1;
-            }
-        } else if (!max_pressed && max_printed == 1) {
-            max_printed = 0;
-        }
-
-        if (run_flag && backoff_state == BACKOFF_NONE && !min_pressed && !max_pressed) {
-            if (prism_enc_move_active) {
-                update_prism_encoder_move();
-            } else {
-                driver_update_power(prism_drv, prismMotor.distanceToGo() != 0);
-                prismMotor.run();
-
-                if (prism_set_pending && prismMotor.distanceToGo() == 0) {
-                    prism_set_pending = false;
-                    Serial.print("Prism reached target: STEP=");
-                    Serial.print(motor_get_step(STP_PRISM));
-                    Serial.print(", ENC=");
-                    Serial.println(motor_get_encoder());
-                }
-            }
-        } else if (!run_flag && prism_enc_move_active) {
-            prism_enc_last_raw = prismEncoder.read();
-            prism_enc_last_progress_ms = millis();
-        }
+        return false;
     }
 
-    // --- Матрица: концевик, неблокирующий отъезд и генерация шагов ---
-    if (matrix_backoff_state != MATRIX_BACKOFF_NONE) {
+    handle_prism_limit(min_pressed, prism_backoff.min_printed, BACKOFF_FROM_MIN, "MIN", LIMIT_BACKOFF_SPEED);
+    if (prism_backoff.state == BACKOFF_NONE) {
+        handle_prism_limit(max_pressed, prism_backoff.max_printed, BACKOFF_FROM_MAX, "MAX", -LIMIT_BACKOFF_SPEED);
+    } else if (!max_pressed) {
+        prism_backoff.max_printed = 0;
+    }
+
+    if (run_flag && prism_backoff.state == BACKOFF_NONE && !min_pressed && !max_pressed) {
+        if (prism_enc.active) {
+            update_prism_encoder_move();
+        } else {
+            driver_update_power(prism_drv, prismMotor.distanceToGo() != 0);
+            prismMotor.run();
+            if (pending.prism && prismMotor.distanceToGo() == 0) {
+                pending.prism = false;
+                print_prism_reached();
+            }
+        }
+    } else if (!run_flag && prism_enc.active) {
+        // Не копим таймаут заклинивания, пока движение приостановлено командой RUN 0.
+        prism_enc.last_raw = prismEncoder.read();
+        prism_enc.last_progress_ms = millis();
+    }
+
+    return true;
+}
+
+static void update_matrix(bool matrix_min_pressed) {
+    if (matrix_backoff.state != MATRIX_BACKOFF_NONE) {
         if (run_flag) {
             driver_enable(matrix_x_drv);
             driver_enable(matrix_y_drv);
             update_matrix_limit_backoff();
         } else {
-            matrix_backoff_state = MATRIX_BACKOFF_NONE;
-            matrix_backoff_release_ms = 0;
-            matrix_min_printed = 0;
-            restore_matrix_backoff_speed();
+            matrix_backoff_clear();
         }
-    } else if (matrix_min_pressed) {
+        return;
+    }
+
+    if (matrix_min_pressed) {
         if (run_flag) {
-            matrix_min_printed = 1;
+            matrix_backoff.min_printed = 1;
             start_matrix_limit_backoff();
-        } else if (matrix_min_printed == 0) {
+        } else if (matrix_backoff.min_printed == 0) {
             Serial.println("Limit switch MATRIX_MIN triggered!");
             matrix_halt_now();
-            matrix_min_printed = 1;
+            matrix_backoff.min_printed = 1;
         }
-    } else {
-        if (matrix_min_printed == 1) {
-            matrix_min_printed = 0;
-        }
+        return;
+    }
 
-        if (run_flag) {
-            driver_update_power(matrix_x_drv, matrixX.distanceToGo() != 0);
-            driver_update_power(matrix_y_drv, matrixY.distanceToGo() != 0);
+    matrix_backoff.min_printed = 0;
+    if (!run_flag) {
+        return;
+    }
 
-            matrixX.run();
-            matrixY.run();
+    driver_update_power(matrix_x_drv, matrixX.distanceToGo() != 0);
+    driver_update_power(matrix_y_drv, matrixY.distanceToGo() != 0);
+    matrixX.run();
+    matrixY.run();
 
-            if (matrix_set_pending && matrixX.distanceToGo() == 0 && matrixY.distanceToGo() == 0) {
-                matrix_set_pending = false;
-                Serial.print("Matrix(X+Y) reached target: X=");
-                Serial.print(matrixX.currentPosition());
-                Serial.print(", Y=");
-                Serial.println(matrixY.currentPosition());
-            }
-
-            if (matrix_x_set_pending && matrixX.distanceToGo() == 0) {
-                matrix_x_set_pending = false;
-                Serial.print("MatrixX reached target: X=");
-                Serial.println(matrixX.currentPosition());
-            }
-
-            if (matrix_y_set_pending && matrixY.distanceToGo() == 0) {
-                matrix_y_set_pending = false;
-                Serial.print("MatrixY reached target: Y=");
-                Serial.println(matrixY.currentPosition());
-            }
-        }
+    if (pending.matrix && matrix_at_target()) {
+        pending.matrix = false;
+        Serial.print("Matrix(X+Y) reached target: X=");
+        Serial.print(matrixX.currentPosition());
+        Serial.print(", Y=");
+        Serial.println(matrixY.currentPosition());
+    }
+    if (pending.x && matrixX.distanceToGo() == 0) {
+        pending.x = false;
+        Serial.print("MatrixX reached target: X=");
+        Serial.println(matrixX.currentPosition());
+    }
+    if (pending.y && matrixY.distanceToGo() == 0) {
+        pending.y = false;
+        Serial.print("MatrixY reached target: Y=");
+        Serial.println(matrixY.currentPosition());
     }
 }
 
-// --------------------------------------------------------------------------
+void motor_update(void) {
+    bool min_pressed        = (digitalRead(PRISM_MIN_SWITCH) == LOW);
+    bool max_pressed        = (digitalRead(PRISM_MAX_SWITCH) == LOW);
+    bool matrix_min_pressed = (digitalRead(MATRIX_MIN_SWITCH) == LOW);
+
+    if (update_prism(min_pressed, max_pressed)) {
+        update_matrix(matrix_min_pressed);
+    }
+}
+
+// ==========================================================================
+// 6. Поиск нуля (HOME и HOMEM)
+// ==========================================================================
+
 bool motor_home_prism(void) {
     if (homing_active) {
         return false;
@@ -576,16 +677,16 @@ bool motor_home_prism(void) {
     homing_active = true;
 
     int prev_ms = prism_ms_state;
-
-    backoff_state = BACKOFF_NONE;
-    backoff_release_ms = 0;
+    prism_backoff.state = BACKOFF_NONE;
+    prism_backoff.release_ms = 0;
     motor_start();
     driver_enable(prism_drv);
+
+    // Этап 1. Быстрый подход к концевику MIN на крупном шаге.
     motor_set_ms(PRISM_MS_COARSE);
     prismMotor.setSpeed(HOMING_APPROACH_SPEED);
-
     unsigned long start_time = millis();
-    bool homing_success = false;
+    bool ok = false;
 
     while (millis() - start_time < HOMING_APPROACH_TIMEOUT_MS) {
         serial_poll();
@@ -593,90 +694,71 @@ bool motor_home_prism(void) {
             break;
         }
         if (digitalRead(PRISM_MIN_SWITCH) == LOW) {
-            homing_success = true;
+            ok = true;
             break;
         }
         prismMotor.runSpeed();
     }
-
     prism_halt_now();
 
-    if (homing_success) {
-        // 1. Сначала отъезжаем от концевика до его устойчивого размыкания
+    // Этап 2. Отъезд от концевика до его устойчивого размыкания (защита от дребезга).
+    if (ok) {
         motor_set_ms(PRISM_MS_COARSE);
         prismMotor.setSpeed(LIMIT_BACKOFF_SPEED);
-
         unsigned long release_start = millis();
         unsigned long release_confirm_ms = 0;
-        bool switch_released = false;
+        ok = false;
 
         while (millis() - release_start < LIMIT_BACKOFF_TIMEOUT_MS) {
             serial_poll();
             if (!run_flag || digitalRead(PRISM_MAX_SWITCH) == LOW) {
                 break;
             }
-            if (digitalRead(PRISM_MIN_SWITCH) == HIGH) {
-                if (release_confirm_ms == 0) {
-                    release_confirm_ms = millis();
-                } else if (millis() - release_confirm_ms >= LIMIT_BACKOFF_CLEAR_MS) {
-                    switch_released = true;
-                    break;
-                }
-            } else {
-                release_confirm_ms = 0;
+            if (switch_released_stable(PRISM_MIN_SWITCH, release_confirm_ms)) {
+                ok = true;
+                break;
             }
             prismMotor.runSpeed();
         }
-
         prism_halt_now();
-
-        if (switch_released) {
-            // 2. Сбрасываем позиции шаговика и энкодера после схода с концевика
-            prismMotor.setCurrentPosition(0);
-            prism_encoder_zero();
-
-            // 3. Медленно доезжаем до целевой позиции по энкодеру
-            motor_set_ms(PRISM_MS_FINE);
-            prismMotor.setSpeed(HOMING_FINE_SPEED);
-
-            unsigned long backoff_start = millis();
-            bool backoff_success = false;
-
-            while (millis() - backoff_start < HOMING_FINE_TIMEOUT_MS) {
-                serial_poll();
-                if (!run_flag || digitalRead(PRISM_MAX_SWITCH) == LOW) {
-                    break;
-                }
-                if (prismEncoder.read() >= HOMING_TARGET_ENC_POS) {
-                    backoff_success = true;
-                    break;
-                }
-                prismMotor.runSpeed();
-            }
-
-            prism_halt_now();
-
-            if (backoff_success) {
-                // 4. Финальное обнуление в рабочий ноль
-                prismMotor.setCurrentPosition(0);
-                prism_encoder_zero();
-            } else {
-                homing_success = false;
-            }
-        } else {
-            homing_success = false;
-        }
     }
 
-    min_printed = 0;
-    max_printed = 0;
+    // Этап 3. Промежуточное обнуление и медленный доезд в режиме 1/16 до HOMING_TARGET_ENC_POS.
+    if (ok) {
+        prismMotor.setCurrentPosition(0);
+        prism_encoder_zero();
+        motor_set_ms(PRISM_MS_FINE);
+        prismMotor.setSpeed(HOMING_FINE_SPEED);
+        unsigned long fine_start = millis();
+        ok = false;
+
+        while (millis() - fine_start < HOMING_FINE_TIMEOUT_MS) {
+            serial_poll();
+            if (!run_flag || digitalRead(PRISM_MAX_SWITCH) == LOW) {
+                break;
+            }
+            if (prismEncoder.read() >= HOMING_TARGET_ENC_POS) {
+                ok = true;
+                break;
+            }
+            prismMotor.runSpeed();
+        }
+        prism_halt_now();
+    }
+
+    // Этап 4. Финальное обнуление шаговика и энкодера в рабочий ноль.
+    if (ok) {
+        prismMotor.setCurrentPosition(0);
+        prism_encoder_zero();
+    }
+
+    prism_backoff.min_printed = 0;
+    prism_backoff.max_printed = 0;
     motor_set_ms(prev_ms);
     homing_active = false;
-    // motor_stop();
-    return homing_success;
+    return ok;
 }
 
-// --------------------------------------------------------------------------
 bool motor_home_matrix(void) {
     if (homing_active) {
         return false;
@@ -687,18 +769,17 @@ bool motor_home_matrix(void) {
     float prev_max_x = matrixX.maxSpeed();
     float prev_max_y = matrixY.maxSpeed();
 
-    matrix_backoff_state = MATRIX_BACKOFF_NONE;
-    matrix_backoff_release_ms = 0;
+    matrix_backoff.state = MATRIX_BACKOFF_NONE;
+    matrix_backoff.release_ms = 0;
     motor_start();
     driver_enable(matrix_x_drv);
     driver_enable(matrix_y_drv);
-    matrixX.setMaxSpeed(fabsf(MATRIX_HOMING_APPROACH_SPEED));
-    matrixY.setMaxSpeed(fabsf(MATRIX_HOMING_APPROACH_SPEED));
-    matrixX.setSpeed(MATRIX_HOMING_APPROACH_SPEED);
-    matrixY.setSpeed(MATRIX_HOMING_APPROACH_SPEED);
 
+    // Этап 1. Поиск концевика MATRIX_MIN_SWITCH в отрицательном направлении.
+    matrix_set_max_speed(fabsf(MATRIX_HOMING_APPROACH_SPEED));
+    matrix_set_speed(MATRIX_HOMING_APPROACH_SPEED);
     unsigned long start_time = millis();
-    bool homing_success = false;
+    bool ok = false;
 
     while (millis() - start_time < MATRIX_HOMING_APPROACH_TIMEOUT_MS) {
         serial_poll();
@@ -706,155 +787,130 @@ bool motor_home_matrix(void) {
             break;
         }
         if (digitalRead(MATRIX_MIN_SWITCH) == LOW) {
-            homing_success = true;
+            ok = true;
             break;
         }
-        matrixX.runSpeed();
-        matrixY.runSpeed();
+        matrix_run_speed();
     }
-
     matrix_halt_now();
 
-    if (homing_success) {
-        // Отъезд от концевика в положительном направлении до устойчивого размыкания
-        matrixX.setSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-        matrixY.setSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-
+    // Этап 2. Отъезд в положительном направлении до устойчивого размыкания концевика.
+    if (ok) {
+        matrix_set_speed(MATRIX_LIMIT_BACKOFF_SPEED);
         unsigned long release_start = millis();
         unsigned long release_confirm_ms = 0;
-        bool switch_released = false;
+        ok = false;
 
         while (millis() - release_start < LIMIT_BACKOFF_TIMEOUT_MS) {
             serial_poll();
             if (!run_flag) {
                 break;
             }
-            if (digitalRead(MATRIX_MIN_SWITCH) == HIGH) {
-                if (release_confirm_ms == 0) {
-                    release_confirm_ms = millis();
-                } else if (millis() - release_confirm_ms >= LIMIT_BACKOFF_CLEAR_MS) {
-                    switch_released = true;
-                    break;
-                }
-            } else {
-                release_confirm_ms = 0;
+            if (switch_released_stable(MATRIX_MIN_SWITCH, release_confirm_ms)) {
+                ok = true;
+                break;
             }
-            matrixX.runSpeed();
-            matrixY.runSpeed();
+            matrix_run_speed();
         }
-
         matrix_halt_now();
+    }
 
-        if (switch_released) {
-            // Доезжаем ещё MATRIX_LIMIT_BACKOFF_STEPS шагов в плюс от точки размыкания
-            matrixX.setMaxSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-            matrixY.setMaxSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-            matrixX.move(MATRIX_LIMIT_BACKOFF_STEPS);
-            matrixY.move(MATRIX_LIMIT_BACKOFF_STEPS);
-            matrixX.setSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
-            matrixY.setSpeed(MATRIX_LIMIT_BACKOFF_SPEED);
+    // Этап 3. Дополнительный отъезд на MATRIX_LIMIT_BACKOFF_STEPS шагов в "+" и обнуление.
+    if (ok) {
+        matrix_set_max_speed(MATRIX_LIMIT_BACKOFF_SPEED);
+        matrixX.move(MATRIX_LIMIT_BACKOFF_STEPS);
+        matrixY.move(MATRIX_LIMIT_BACKOFF_STEPS);
+        matrix_set_speed(MATRIX_LIMIT_BACKOFF_SPEED);
+        unsigned long clear_start = millis();
+        ok = false;
 
-            unsigned long clear_start = millis();
-            bool clear_done = false;
-
-            while (millis() - clear_start < LIMIT_BACKOFF_TIMEOUT_MS) {
-                serial_poll();
-                if (!run_flag) {
-                    break;
-                }
-                matrixX.runSpeedToPosition();
-                matrixY.runSpeedToPosition();
-                if (matrixX.distanceToGo() == 0 && matrixY.distanceToGo() == 0) {
-                    clear_done = true;
-                    break;
-                }
+        while (millis() - clear_start < LIMIT_BACKOFF_TIMEOUT_MS) {
+            serial_poll();
+            if (!run_flag) {
+                break;
             }
-
-            matrix_halt_now();
-
-            if (clear_done) {
-                matrixX.setCurrentPosition(0);
-                matrixY.setCurrentPosition(0);
-            } else {
-                homing_success = false;
+            matrix_run_speed_to_pos();
+            if (matrix_at_target()) {
+                ok = true;
+                break;
             }
-        } else {
-            homing_success = false;
         }
+        matrix_halt_now();
+    }
+
+    if (ok) {
+        matrixX.setCurrentPosition(0);
+        matrixY.setCurrentPosition(0);
     }
 
     matrixX.setMaxSpeed(prev_max_x);
     matrixY.setMaxSpeed(prev_max_y);
-    matrix_min_printed = 0;
+    matrix_backoff.min_printed = 0;
     homing_active = false;
-    return homing_success;
+    return ok;
 }
 
-// --------------------------------------------------------------------------
+// ==========================================================================
+// 7. Команды перемещения, параметров и микрошага
+// ==========================================================================
+
 static void motor_command_steps(int stp_index, long value, bool is_relative) {
     if (stp_index == STP_PRISM) {
-        if (backoff_state == BACKOFF_NONE) {
-            prism_enc_cancel();
-            if (prism_ms_state == PRISM_MS_FINE) {
-                value *= PRISM_MS_MULTIPLIER;
-            }
-            if (is_relative) {
-                prismMotor.move(value);
-            } else {
-                prismMotor.moveTo(value);
-            }
-            prism_set_pending = true;
+        if (prism_backoff.state != BACKOFF_NONE) {
+            return;
         }
-    } else if (stp_index == STP_MATRIX) {
-        if (matrix_backoff_state == MATRIX_BACKOFF_NONE) {
-            int64_t raw_x = is_relative
-                ? ((int64_t)matrixX.currentPosition() + (int64_t)value)
-                : (int64_t)value;
-            int64_t raw_y = is_relative
-                ? ((int64_t)matrixY.currentPosition() + (int64_t)value)
-                : (int64_t)value;
-            long tgt_x = clamp_matrix_pos(raw_x);
-            long tgt_y = clamp_matrix_pos(raw_y);
-            if (tgt_x != raw_x || tgt_y != raw_y) {
-                Serial.print("Matrix target clamped to range 0..7400: X=");
-                Serial.print(tgt_x);
-                Serial.print(", Y=");
-                Serial.println(tgt_y);
-            }
-            matrixX.moveTo(tgt_x);
-            matrixY.moveTo(tgt_y);
-            matrix_set_pending = true;
-            matrix_x_set_pending = false;
-            matrix_y_set_pending = false;
+        prism_enc_cancel();
+        if (prism_ms_state == PRISM_MS_FINE) {
+            value *= PRISM_MS_MULTIPLIER;
         }
+        if (is_relative) {
+            prismMotor.move(value);
+        } else {
+            prismMotor.moveTo(value);
+        }
+        pending.prism = true;
+        return;
+    }
+
+    if (matrix_backoff.state != MATRIX_BACKOFF_NONE) {
+        return;
+    }
+
+    if (stp_index == STP_MATRIX) {
+        bool cx = false, cy = false;
+        long tgt_x = compute_matrix_target(matrixX, value, is_relative, cx);
+        long tgt_y = compute_matrix_target(matrixY, value, is_relative, cy);
+        if (cx || cy) {
+            Serial.print("Matrix target clamped to range 0..7400: X=");
+            Serial.print(tgt_x);
+            Serial.print(", Y=");
+            Serial.println(tgt_y);
+        }
+        matrixX.moveTo(tgt_x);
+        matrixY.moveTo(tgt_y);
+        pending.matrix = true;
+        pending.x = false;
+        pending.y = false;
     } else if (stp_index == STP_X) {
-        if (matrix_backoff_state == MATRIX_BACKOFF_NONE) {
-            int64_t raw_x = is_relative
-                ? ((int64_t)matrixX.currentPosition() + (int64_t)value)
-                : (int64_t)value;
-            long tgt_x = clamp_matrix_pos(raw_x);
-            if (tgt_x != raw_x) {
-                Serial.print("MatrixX target clamped to range 0..7400: X=");
-                Serial.println(tgt_x);
-            }
-            matrixX.moveTo(tgt_x);
-            matrix_x_set_pending = true;
-            matrix_set_pending = false;
+        bool cx = false;
+        long tgt_x = compute_matrix_target(matrixX, value, is_relative, cx);
+        if (cx) {
+            Serial.print("MatrixX target clamped to range 0..7400: X=");
+            Serial.println(tgt_x);
         }
+        matrixX.moveTo(tgt_x);
+        pending.x = true;
+        pending.matrix = false;
     } else if (stp_index == STP_Y) {
-        if (matrix_backoff_state == MATRIX_BACKOFF_NONE) {
-            int64_t raw_y = is_relative
-                ? ((int64_t)matrixY.currentPosition() + (int64_t)value)
-                : (int64_t)value;
-            long tgt_y = clamp_matrix_pos(raw_y);
-            if (tgt_y != raw_y) {
-                Serial.print("MatrixY target clamped to range 0..7400: Y=");
-                Serial.println(tgt_y);
-            }
-            matrixY.moveTo(tgt_y);
-            matrix_y_set_pending = true;
-            matrix_set_pending = false;
+        bool cy = false;
+        long tgt_y = compute_matrix_target(matrixY, value, is_relative, cy);
+        if (cy) {
+            Serial.print("MatrixY target clamped to range 0..7400: Y=");
+            Serial.println(tgt_y);
         }
+        matrixY.moveTo(tgt_y);
+        pending.y = true;
+        pending.matrix = false;
     }
 }
 
@@ -862,82 +918,78 @@ void motor_set_step(int stp_index, long target) {
     motor_command_steps(stp_index, target, false);
 }
 
-// --------------------------------------------------------------------------
 void motor_move_step(int stp_index, long delta) {
     motor_command_steps(stp_index, delta, true);
 }
 
-// --------------------------------------------------------------------------
 void motor_set_encoder(long target) {
-    if (backoff_state != BACKOFF_NONE) {
+    if (prism_backoff.state != BACKOFF_NONE) {
         return;
     }
     prism_halt_now();
-    prism_enc_target = target;
-    prism_enc_move_active = true;
-    prism_enc_dir = 0;
-    prism_enc_last_raw = prismEncoder.read();
-    prism_enc_last_progress_ms = millis();
+    prism_enc.target = target;
+    prism_enc.active = true;
+    prism_enc.dir = 0;
+    prism_enc.last_raw = prismEncoder.read();
+    prism_enc.last_progress_ms = millis();
 }
 
-// --------------------------------------------------------------------------
 void motor_move_encoder(long delta) {
     motor_set_encoder(motor_get_encoder() + delta);
 }
 
-// --------------------------------------------------------------------------
 void motor_zero(int stp_index) {
-    if (stp_index == STP_PRISM) {
-        prismMotor.setCurrentPosition(0);
-        prism_encoder_zero();
-        prism_set_pending = false;
-        prism_enc_cancel();
-    } else if (stp_index == STP_MATRIX) {
-        matrixX.setCurrentPosition(0);
-        matrixY.setCurrentPosition(0);
-        matrix_set_pending = false;
-        matrix_x_set_pending = false;
-        matrix_y_set_pending = false;
-    } else if (stp_index == STP_X) {
-        matrixX.setCurrentPosition(0);
-        matrix_x_set_pending = false;
-        matrix_set_pending = false;
-    } else if (stp_index == STP_Y) {
-        matrixY.setCurrentPosition(0);
-        matrix_y_set_pending = false;
-        matrix_set_pending = false;
+    switch (stp_index) {
+        case STP_PRISM:
+            prismMotor.setCurrentPosition(0);
+            prism_encoder_zero();
+            pending.prism = false;
+            prism_enc_cancel();
+            break;
+        case STP_MATRIX:
+            matrixX.setCurrentPosition(0);
+            matrixY.setCurrentPosition(0);
+            pending.matrix = false;
+            pending.x = false;
+            pending.y = false;
+            break;
+        case STP_X:
+            matrixX.setCurrentPosition(0);
+            pending.x = false;
+            pending.matrix = false;
+            break;
+        case STP_Y:
+            matrixY.setCurrentPosition(0);
+            pending.y = false;
+            pending.matrix = false;
+            break;
+        default:
+            break;
     }
 }
 
-// --------------------------------------------------------------------------
 void motor_set_speed(int stp_index, float speed) {
-    if (stp_index == STP_PRISM) {
-        prismMotor.setMaxSpeed(speed);
-    } else if (stp_index == STP_MATRIX) {
-        matrixX.setMaxSpeed(speed);
-        matrixY.setMaxSpeed(speed);
-    } else if (stp_index == STP_X) {
-        matrixX.setMaxSpeed(speed);
-    } else if (stp_index == STP_Y) {
-        matrixY.setMaxSpeed(speed);
+    switch (stp_index) {
+        case STP_PRISM:  prismMotor.setMaxSpeed(speed); break;
+        case STP_MATRIX: matrix_set_max_speed(speed);   break;
+        case STP_X:      matrixX.setMaxSpeed(speed);    break;
+        case STP_Y:      matrixY.setMaxSpeed(speed);    break;
+        default:         break;
     }
 }
 
-// --------------------------------------------------------------------------
 void motor_set_accel(int stp_index, float accel) {
-    if (stp_index == STP_PRISM) {
-        prismMotor.setAcceleration(accel);
-    } else if (stp_index == STP_MATRIX) {
-        matrixX.setAcceleration(accel);
-        matrixY.setAcceleration(accel);
-    } else if (stp_index == STP_X) {
-        matrixX.setAcceleration(accel);
-    } else if (stp_index == STP_Y) {
-        matrixY.setAcceleration(accel);
+    switch (stp_index) {
+        case STP_PRISM:  prismMotor.setAcceleration(accel); break;
+        case STP_MATRIX: matrixX.setAcceleration(accel);
+                         matrixY.setAcceleration(accel);    break;
+        case STP_X:      matrixX.setAcceleration(accel);    break;
+        case STP_Y:      matrixY.setAcceleration(accel);    break;
+        default:         break;
     }
 }
 
-// --------------------------------------------------------------------------
+// Переключает пин MS призмы с пересчётом внутренних координат в пользовательские шаги.
 void motor_set_ms(int state) {
     int new_ms = state ? PRISM_MS_FINE : PRISM_MS_COARSE;
 
@@ -953,7 +1005,7 @@ void motor_set_ms(int state) {
             tgt = scale_steps_rounded(tgt, PRISM_MS_MULTIPLIER);
         }
 
-        if (backoff_state != BACKOFF_NONE || prism_enc_move_active) {
+        if (prism_backoff.state != BACKOFF_NONE || prism_enc.active) {
             float spd = prismMotor.speed();
             prismMotor.setCurrentPosition(cur);
             prismMotor.setSpeed(spd);
@@ -970,77 +1022,61 @@ void motor_set_ms(int state) {
     digitalWrite(PRISM_MOTOR_MS, prism_ms_state);
 }
 
-// --------------------------------------------------------------------------
+// ==========================================================================
+// 8. Чтение состояния осей, энкодера и концевиков
+// ==========================================================================
+
 static long prism_to_user_steps(long raw_steps) {
-    if (prism_ms_state == PRISM_MS_FINE) {
-        return scale_steps_rounded(raw_steps, PRISM_MS_MULTIPLIER);
-    }
-    return raw_steps;
+    return (prism_ms_state == PRISM_MS_FINE)
+        ? scale_steps_rounded(raw_steps, PRISM_MS_MULTIPLIER)
+        : raw_steps;
 }
 
 long motor_get_step(int stp_index) {
     switch (stp_index) {
-        case STP_PRISM: return prism_to_user_steps(prismMotor.currentPosition());
+        case STP_PRISM:  return prism_to_user_steps(prismMotor.currentPosition());
         case STP_MATRIX:
-        case STP_X:     return matrixX.currentPosition();
-        case STP_Y:     return matrixY.currentPosition();
-        default:        return 0;
+        case STP_X:      return matrixX.currentPosition();
+        case STP_Y:      return matrixY.currentPosition();
+        default:         return 0;
     }
 }
 
 long motor_get_target(int stp_index) {
     switch (stp_index) {
-        case STP_PRISM: return prism_to_user_steps(prismMotor.targetPosition());
+        case STP_PRISM:  return prism_to_user_steps(prismMotor.targetPosition());
         case STP_MATRIX:
-        case STP_X:     return matrixX.targetPosition();
-        case STP_Y:     return matrixY.targetPosition();
-        default:        return 0;
+        case STP_X:      return matrixX.targetPosition();
+        case STP_Y:      return matrixY.targetPosition();
+        default:         return 0;
     }
 }
 
 float motor_get_speed(int stp_index) {
     switch (stp_index) {
-        case STP_PRISM: return prismMotor.maxSpeed();
+        case STP_PRISM:  return prismMotor.maxSpeed();
         case STP_MATRIX:
-        case STP_X:     return matrixX.maxSpeed();
-        case STP_Y:     return matrixY.maxSpeed();
-        default:        return 0.0f;
+        case STP_X:      return matrixX.maxSpeed();
+        case STP_Y:      return matrixY.maxSpeed();
+        default:         return 0.0f;
     }
 }
 
+// Чтение энкодера с направленным гистерезисом (подавляет дребезг +-1 тик при развороте).
 long motor_get_encoder(void) {
     long raw = prismEncoder.read();
-    long diff = raw - enc_filtered_pos;
-
+    long diff = raw - enc_filter.pos;
     if (diff == 0) {
-        return enc_filtered_pos;
+        return enc_filter.pos;
     }
 
-    if (enc_last_dir == 0) {
-        if (diff >= ENC_HYSTERESIS) {
-            enc_filtered_pos = raw;
-            enc_last_dir = 1;
-        } else if (diff <= -ENC_HYSTERESIS) {
-            enc_filtered_pos = raw;
-            enc_last_dir = -1;
-        }
-    } else if (enc_last_dir > 0) {
-        if (diff > 0) {
-            enc_filtered_pos = raw;
-        } else if (diff <= -ENC_HYSTERESIS) {
-            enc_filtered_pos = raw;
-            enc_last_dir = -1;
-        }
-    } else {
-        if (diff < 0) {
-            enc_filtered_pos = raw;
-        } else if (diff >= ENC_HYSTERESIS) {
-            enc_filtered_pos = raw;
-            enc_last_dir = 1;
-        }
+    int dir = (diff > 0) ? 1 : -1;
+    long abs_diff = (diff > 0) ? diff : -diff;
+    if (dir == enc_filter.last_dir || abs_diff >= ENC_HYSTERESIS) {
+        enc_filter.pos = raw;
+        enc_filter.last_dir = dir;
     }
-
-    return enc_filtered_pos;
+    return enc_filter.pos;
 }
 
 int motor_check_switch_min(void) {

@@ -1,4 +1,13 @@
+/**
+ * @file cmd.cpp
+ * @brief Парсер и таблица обработчиков текстовых команд Serial.
+ *
+ * Формат запроса: <КОМАНДА>[ <ЦЕЛЫЙ_АРГУМЕНТ>]\n (или \r\n).
+ * Все зарегистрированные команды (24 шт.) сведены в таблицу commands[].
+ */
+
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,18 +16,25 @@
 #include "cmd.h"
 #include "motors.h"
 
-#define CMD_MESG_SIZE   192 // Размер буфера для формирования текстового ответа (байт)
-#define PARSE_BASE_DEC  10  // Основание десятичной системы счисления для strtol
+#define CMD_MESG_SIZE   192 // Размер локального буфера для форматирования ответа (байт)
+#define PARSE_BASE_DEC  10  // Основание системы счисления при разборе аргументов (strtol)
+#define HELP_INDENT     15  // Ширина колонки имени команды в выводе HELP (символов)
+#define HELP_MIN_SPACES 2   // Минимальный пробел между именем команды и описанием
 
 static const char IDENTITY[] = "Lab_ust_Spectrometer interface v. 1.0 (C) 2026";
 
-static char mesg[CMD_MESG_SIZE] = {0};
-static int mesg_len = 0;
+typedef void (*cmd_handler_t)(char *args, void *context);
+
+typedef struct {
+    const char *text_cmd;
+    cmd_handler_t handler;
+    void *context; // Необязательный параметр обработчика (например, индекс оси STP_*)
+    const char *text_help;
+} Cmd_t;
 
 // --------------------------------------------------------------------------
-static bool parse_long_arg(const char *args, long *out_val);
-static const char *axis_name(int stp_index);
-
+// Объявления обработчиков и таблица команд
+// --------------------------------------------------------------------------
 static void cmd_identity(char *args, void *context);
 static void cmd_read(char *args, void *context);
 static void cmd_init(char *args, void *context);
@@ -38,7 +54,7 @@ static void cmd_home(char *args, void *context);
 static void cmd_ping(char *args, void *context);
 static void cmd_help(char *args, void *context);
 
-static Cmd_t commands[CMD_COUNT] = {
+static const Cmd_t commands[] = {
     {"*IDN?",  cmd_identity, NULL,               "Get board identity"},
     {"READ?",  cmd_read,     NULL,               "Read full state (motors, encoder, switches)"},
     {"INIT",   cmd_init,     NULL,               "Init motors and encoder"},
@@ -65,69 +81,49 @@ static Cmd_t commands[CMD_COUNT] = {
     {"HELP",   cmd_help,     NULL,               "Print help"}
 };
 
+static const size_t CMD_COUNT = sizeof(commands) / sizeof(commands[0]);
+
+// --------------------------------------------------------------------------
+// Вспомогательные функции
+// --------------------------------------------------------------------------
+
+// Форматированная отправка строки ответа в Serial через локальный буфер.
+__attribute__((format(printf, 1, 2)))
+static void replyf(const char *fmt, ...) {
+    char buf[CMD_MESG_SIZE];
+    va_list ap;
+    va_start(ap, fmt);
+    int len = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+
+    if (len > 0) {
+        size_t n = ((size_t)len < sizeof(buf)) ? (size_t)len : (sizeof(buf) - 1);
+        Serial.write((const uint8_t *)buf, n);
+    }
+}
+
 static bool cmd_matches(const char *token, size_t token_len, const char *cmd_name) {
     return token_len == strlen(cmd_name) && strncmp(token, cmd_name, token_len) == 0;
 }
 
-void process_cmd(char *cmd) {
-    char *cmd_ptr = NULL;
-    char *cmd_token = strtok_r(cmd, "\r\n", &cmd_ptr);
-
-    while (cmd_token) {
-        while (*cmd_token == ' ' || *cmd_token == '\t') {
-            cmd_token++;
-        }
-
-        if (*cmd_token != '\0') {
-            uint8_t cmd_found = 0;
-            size_t cmd_len = strcspn(cmd_token, " \t");
-
-            for (uint8_t i = 0; i < CMD_COUNT; ++i) {
-                if (cmd_matches(cmd_token, cmd_len, commands[i].text_cmd)) {
-                    if (commands[i].handler) {
-                        commands[i].handler(cmd_token + cmd_len, commands[i].context);
-                    }
-                    cmd_found = 1;
-                    break;
-                }
-            }
-
-            if (!cmd_found) {
-                mesg_len = snprintf(mesg, sizeof(mesg), "Unknown command: %s\r\n", cmd_token);
-                if (mesg_len > 0) {
-                    Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-                }
-            }
-        }
-
-        cmd_token = strtok_r(NULL, "\r\n", &cmd_ptr);
-    }
-}
-
-// --------------------------------------------------------------------------
+// Разбор обязательного целого десятичного аргумента; лишние символы запрещены.
 static bool parse_long_arg(const char *args, long *out_val) {
-    if (args == NULL || args[0] == '\0') {
-        Serial.println("**Error**: Invalid argument!");
-        return false;
-    }
-
-    char *endptr = NULL;
-    long value = strtol(args, &endptr, PARSE_BASE_DEC);
-    if (endptr == args) {
-        Serial.println("**Error**: Invalid argument!");
-        return false;
-    }
-
-    while (*endptr != '\0') {
-        if (!isspace((unsigned char)*endptr)) {
-            Serial.println("**Error**: Invalid argument!");
-            return false;
+    if (args != NULL && args[0] != '\0') {
+        char *endptr = NULL;
+        long value = strtol(args, &endptr, PARSE_BASE_DEC);
+        if (endptr != args) {
+            while (*endptr != '\0' && isspace((unsigned char)*endptr)) {
+                endptr++;
+            }
+            if (*endptr == '\0') {
+                *out_val = value;
+                return true;
+            }
         }
-        endptr++;
     }
 
-    *out_val = value;
-    return true;
+    Serial.println("**Error**: Invalid argument!");
+    return false;
 }
 
 static const char *axis_name(int stp_index) {
@@ -141,47 +137,49 @@ static const char *axis_name(int stp_index) {
 }
 
 // --------------------------------------------------------------------------
+// Диспетчер команд
+// --------------------------------------------------------------------------
+void process_cmd(char *cmd) {
+    char *saveptr = NULL;
+    for (char *token = strtok_r(cmd, "\r\n", &saveptr); token != NULL; token = strtok_r(NULL, "\r\n", &saveptr)) {
+        while (*token == ' ' || *token == '\t') {
+            token++;
+        }
+        if (*token == '\0') {
+            continue;
+        }
+
+        size_t cmd_len = strcspn(token, " \t");
+        bool found = false;
+        for (size_t i = 0; i < CMD_COUNT; ++i) {
+            if (cmd_matches(token, cmd_len, commands[i].text_cmd)) {
+                commands[i].handler(token + cmd_len, commands[i].context);
+                found = true;
+                break;
+            }
+        }
+
+        if (!found) {
+            replyf("Unknown command: %s\r\n", token);
+        }
+    }
+}
+
+// --------------------------------------------------------------------------
+// Служебные команды и чтение состояния
+// --------------------------------------------------------------------------
 static void cmd_identity(char *args, void *context) {
     (void)args;
     (void)context;
     Serial.println(IDENTITY);
 }
 
-// --------------------------------------------------------------------------
 static void cmd_ping(char *args, void *context) {
     (void)args;
     (void)context;
     Serial.println("ping");
 }
 
-// --------------------------------------------------------------------------
-static void cmd_read(char *args, void *context) {
-    (void)args;
-    (void)context;
-
-    long enc = motor_get_encoder();
-    long p_pos = motor_get_step(STP_PRISM);
-    long x_pos = motor_get_step(STP_X);
-    long y_pos = motor_get_step(STP_Y);
-    int min_sw = motor_check_switch_min();
-    int max_sw = motor_check_switch_max();
-    int mat_sw = motor_check_switch_matrix_min();
-
-    mesg_len = snprintf(
-        mesg,
-        sizeof(mesg),
-        "P=%ld (ENC=%ld, spd=%.1f), X=%ld (spd=%.1f), Y=%ld (spd=%.1f), RUN=%d, SW_MIN=%d, SW_MAX=%d, SW_MAT=%d\r\n",
-        p_pos, enc, motor_get_speed(STP_PRISM),
-        x_pos, motor_get_speed(STP_X),
-        y_pos, motor_get_speed(STP_Y),
-        run_flag, min_sw, max_sw, mat_sw
-    );
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
-}
-
-// --------------------------------------------------------------------------
 static void cmd_init(char *args, void *context) {
     (void)args;
     (void)context;
@@ -189,26 +187,49 @@ static void cmd_init(char *args, void *context) {
     Serial.println("Motors initialized.");
 }
 
-// --------------------------------------------------------------------------
+// Снимок состояния всех осей, флага RUN и всех трёх концевиков.
+static void cmd_read(char *args, void *context) {
+    (void)args;
+    (void)context;
+
+    replyf(
+        "P=%ld (ENC=%ld, spd=%.1f), X=%ld (spd=%.1f), Y=%ld (spd=%.1f), RUN=%d, SW_MIN=%d, SW_MAX=%d, SW_MAT=%d\r\n",
+        motor_get_step(STP_PRISM), motor_get_encoder(), motor_get_speed(STP_PRISM),
+        motor_get_step(STP_X), motor_get_speed(STP_X),
+        motor_get_step(STP_Y), motor_get_speed(STP_Y),
+        run_flag,
+        motor_check_switch_min(),
+        motor_check_switch_max(),
+        motor_check_switch_matrix_min()
+    );
+}
+
 static void cmd_pos(char *args, void *context) {
     (void)args;
     (void)context;
 
-    long enc = motor_get_encoder();
-    long cur = motor_get_step(STP_PRISM);
-    long tgt = motor_get_target(STP_PRISM);
-
-    mesg_len = snprintf(
-        mesg,
-        sizeof(mesg),
+    replyf(
         "PRISM ENC: %ld, STEP: %ld, TARGET: %ld\r\n",
-        enc, cur, tgt
+        motor_get_encoder(),
+        motor_get_step(STP_PRISM),
+        motor_get_target(STP_PRISM)
     );
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
 }
 
+static void cmd_switches(char *args, void *context) {
+    (void)args;
+    (void)context;
+
+    replyf(
+        "SW_MIN=%d, SW_MAX=%d, SW_MAT=%d\r\n",
+        motor_check_switch_min(),
+        motor_check_switch_max(),
+        motor_check_switch_matrix_min()
+    );
+}
+
+// --------------------------------------------------------------------------
+// Движение и обнуление осей
 // --------------------------------------------------------------------------
 static void cmd_set(char *args, void *context) {
     int stp_index = (int)(intptr_t)context;
@@ -216,76 +237,49 @@ static void cmd_set(char *args, void *context) {
     if (!parse_long_arg(args, &value)) {
         return;
     }
-
     motor_set_step(stp_index, value);
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "Set %s target = %ld\r\n", axis_name(stp_index), value);
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
+    replyf("Set %s target = %ld\r\n", axis_name(stp_index), value);
 }
 
-// --------------------------------------------------------------------------
 static void cmd_move(char *args, void *context) {
     int stp_index = (int)(intptr_t)context;
     long value = 0;
     if (!parse_long_arg(args, &value)) {
         return;
     }
-
     motor_move_step(stp_index, value);
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "Move %s delta = %ld\r\n", axis_name(stp_index), value);
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
+    replyf("Move %s delta = %ld\r\n", axis_name(stp_index), value);
 }
 
-// --------------------------------------------------------------------------
 static void cmd_set_enc(char *args, void *context) {
     (void)context;
     long value = 0;
     if (!parse_long_arg(args, &value)) {
         return;
     }
-
     motor_set_encoder(value);
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "Set Prism encoder target = %ld\r\n", value);
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
+    replyf("Set Prism encoder target = %ld\r\n", value);
 }
 
-// --------------------------------------------------------------------------
 static void cmd_move_enc(char *args, void *context) {
     (void)context;
     long value = 0;
     if (!parse_long_arg(args, &value)) {
         return;
     }
-
     motor_move_encoder(value);
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "Move Prism encoder delta = %ld\r\n", value);
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
+    replyf("Move Prism encoder delta = %ld\r\n", value);
 }
 
-// --------------------------------------------------------------------------
 static void cmd_zero(char *args, void *context) {
     (void)args;
     int stp_index = (int)(intptr_t)context;
-
     motor_zero(stp_index);
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "Zero %s position\r\n", axis_name(stp_index));
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
+    replyf("Zero %s position\r\n", axis_name(stp_index));
 }
 
+// --------------------------------------------------------------------------
+// Параметры движения, питание драйверов и поиск нуля
 // --------------------------------------------------------------------------
 static void cmd_speed(char *args, void *context) {
     int stp_index = (int)(intptr_t)context;
@@ -293,131 +287,79 @@ static void cmd_speed(char *args, void *context) {
     if (!parse_long_arg(args, &value)) {
         return;
     }
-
     if (value <= 0) {
         Serial.println("**Error**: Speed must be > 0!");
         return;
     }
-
     motor_set_speed(stp_index, (float)value);
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "Set %s max speed = %ld\r\n", axis_name(stp_index), value);
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
+    replyf("Set %s max speed = %ld\r\n", axis_name(stp_index), value);
 }
 
-// --------------------------------------------------------------------------
 static void cmd_accel(char *args, void *context) {
     int stp_index = (int)(intptr_t)context;
     long value = 0;
     if (!parse_long_arg(args, &value)) {
         return;
     }
-
     if (value <= 0) {
         Serial.println("**Error**: Acceleration must be > 0!");
         return;
     }
-
     motor_set_accel(stp_index, (float)value);
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "Set %s accel = %ld\r\n", axis_name(stp_index), value);
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
+    replyf("Set %s accel = %ld\r\n", axis_name(stp_index), value);
 }
 
-// --------------------------------------------------------------------------
 static void cmd_run(char *args, void *context) {
     (void)context;
     long value = 0;
     if (!parse_long_arg(args, &value)) {
         return;
     }
-
     if (value != 0) {
         motor_start();
     } else {
         motor_stop();
     }
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "Run: %d\r\n", run_flag);
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
+    replyf("Run: %d\r\n", run_flag);
 }
 
-// --------------------------------------------------------------------------
 static void cmd_stop(char *args, void *context) {
     (void)args;
     (void)context;
-
     motor_emergency_stop();
     Serial.println("All motors stopped.");
 }
 
-// --------------------------------------------------------------------------
 static void cmd_ms(char *args, void *context) {
     (void)context;
     long value = 0;
     if (!parse_long_arg(args, &value)) {
         return;
     }
-
     int state = (value != 0) ? 1 : 0;
     motor_set_ms(state);
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "Prism MS = %d\r\n", state);
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
+    replyf("Prism MS = %d\r\n", state);
 }
 
-// --------------------------------------------------------------------------
-static void cmd_switches(char *args, void *context) {
-    (void)args;
-    (void)context;
-
-    int min_sw = motor_check_switch_min();
-    int max_sw = motor_check_switch_max();
-    int mat_sw = motor_check_switch_matrix_min();
-
-    mesg_len = snprintf(mesg, sizeof(mesg), "SW_MIN=%d, SW_MAX=%d, SW_MAT=%d\r\n", min_sw, max_sw, mat_sw);
-    if (mesg_len > 0) {
-        Serial.write((const uint8_t *)mesg, (size_t)mesg_len);
-    }
-}
-
-// --------------------------------------------------------------------------
 static void cmd_home(char *args, void *context) {
     (void)args;
-    int stp_index = (int)(intptr_t)context;
+    bool is_matrix = ((int)(intptr_t)context == STP_MATRIX);
+    const char *label = is_matrix ? "Matrix" : "Prism";
 
-    if (stp_index == STP_MATRIX) {
-        Serial.println("Homing matrix...");
-        if (motor_home_matrix()) {
-            Serial.println("Matrix homing complete.");
-        } else if (!run_flag) {
-            Serial.println("Matrix homing stopped.");
-        } else {
-            Serial.println("ERROR: Matrix homing timeout.");
-        }
+    Serial.println(is_matrix ? "Homing matrix..." : "Homing prism...");
+    bool ok = is_matrix ? motor_home_matrix() : motor_home_prism();
+    if (ok) {
+        replyf("%s homing complete.\r\n", label);
+    } else if (!run_flag) {
+        replyf("%s homing stopped.\r\n", label);
     } else {
-        Serial.println("Homing prism...");
-        if (motor_home_prism()) {
-            Serial.println("Prism homing complete.");
-        } else if (!run_flag) {
-            Serial.println("Prism homing stopped.");
-        } else {
-            Serial.println("ERROR: Prism homing timeout.");
-        }
+        replyf("ERROR: %s homing timeout.\r\n", label);
     }
 }
 
 // --------------------------------------------------------------------------
-#define HELP_INDENT     15 // Ширина колонки с именем команды в выводе HELP (символов)
-#define HELP_MIN_SPACES 2  // Минимальный отступ между именем команды и описанием в HELP
+// Справка HELP
+// --------------------------------------------------------------------------
 static void print_help_entry(const Cmd_t *entry) {
     Serial.print(entry->text_cmd);
     int spaces = HELP_INDENT - (int)strlen(entry->text_cmd);
@@ -443,16 +385,17 @@ static void cmd_help(char *args, void *context) {
 
     if (args != NULL && *args != '\0') {
         size_t arg_len = strcspn(args, " \t");
-        for (int i = 0; i < CMD_COUNT; i++) {
+        for (size_t i = 0; i < CMD_COUNT; i++) {
             if (cmd_matches(args, arg_len, commands[i].text_cmd)) {
                 print_help_entry(&commands[i]);
                 return;
             }
         }
         Serial.println("Unknown command for HELP.");
-    } else {
-        for (int i = 0; i < CMD_COUNT; i++) {
-            print_help_entry(&commands[i]);
-        }
+        return;
+    }
+
+    for (size_t i = 0; i < CMD_COUNT; i++) {
+        print_help_entry(&commands[i]);
     }
 }
